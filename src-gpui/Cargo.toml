@@ -1,0 +1,29 @@
+[package]
+name = "keystone"
+version.workspace = true
+edition.workspace = true
+description = "Keystone — Argus-styled Rust + GPUI Database & SSH Vault + MCP Server"
+
+[[bin]]
+name = "keystone"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+async-channel.workspace = true
+vte.workspace = true
+gpui-kit.workspace = true
+keystone-vault.workspace = true
+keystone-policy.workspace = true
+keystone-ssh.workspace = true
+keystone-db.workspace = true
+keystone-ipc.workspace = true
+keystone-mcp.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

@@ -1,0 +1,18 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Local machine-specific Cargo overrides (e.g., precompiled GPUI_SHADERS_DIR)
+/.cargo/config.toml
+
+# Local vault / runtime files
+*.db
+*.db-wal
+*.db-shm
+ipc.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

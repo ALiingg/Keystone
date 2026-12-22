@@ -1,0 +1,179 @@
+use gpui_kit::*;
+use keystone_vault::{ConnectionKind, EnvTag, McpPolicy, ThemePreference};
+
+/// Exact Argus Windows 11 Fluent palette mapped from `_ui_refs/Argus/resources/theme.json`.
+#[derive(Clone, Copy)]
+pub struct ArgusPalette {
+    pub is_dark: bool,
+    pub window_bg: Rgba,
+    pub chrome_bg: Rgba,
+    pub layer: Hsla,
+    pub layer_strong: Hsla,
+    pub card_bg: Rgba,
+    pub surface_subtle: Rgba,
+    pub hover: Hsla,
+    pub hover_strong: Hsla,
+    pub border: Hsla,
+    pub border_strong: Hsla,
+    pub ink: Rgba,
+    pub ink_2: Rgba,
+    pub ink_3: Rgba,
+    pub accent: Rgba,
+    pub on_accent: Rgba,
+    pub accent_soft: Hsla,
+    pub danger: Rgba,
+    pub danger_soft: Hsla,
+    pub success: Rgba,
+    pub success_soft: Hsla,
+    pub warn: Rgba,
+    pub warn_soft: Hsla,
+    pub purple: Rgba,
+    pub cyan: Rgba,
+    pub rose: Rgba,
+    pub term_bg: Rgba,
+    pub term_fg: Rgba,
+}
+
+impl ArgusPalette {
+    pub fn of(dark: bool) -> Self {
+        if dark {
+            let accent = rgb(0x4cc2ff);
+            let danger = rgb(0xff6a5c);
+            let success = rgb(0x4fd18b);
+            let warn = rgb(0xf4b446);
+            Self {
+                is_dark: true,
+                window_bg: rgb(0x202020),
+                chrome_bg: rgb(0x1c1d20),
+                layer: hsla(0.0, 0.0, 1.0, 0.035),
+                layer_strong: hsla(0.0, 0.0, 1.0, 0.06),
+                card_bg: rgb(0x28292e),
+                surface_subtle: rgb(0x24252a),
+                hover: hsla(0.0, 0.0, 1.0, 0.045),
+                hover_strong: hsla(0.0, 0.0, 1.0, 0.08),
+                border: hsla(0.0, 0.0, 1.0, 0.075),
+                border_strong: hsla(0.0, 0.0, 1.0, 0.13),
+                ink: rgb(0xf1f2f6),
+                ink_2: rgb(0xa9adbb),
+                ink_3: rgb(0x6f7384),
+                accent,
+                on_accent: rgb(0x00213b),
+                accent_soft: Hsla { a: 0.16, ..Hsla::from(accent) },
+                danger,
+                danger_soft: Hsla { a: 0.16, ..Hsla::from(danger) },
+                success,
+                success_soft: Hsla { a: 0.15, ..Hsla::from(success) },
+                warn,
+                warn_soft: Hsla { a: 0.16, ..Hsla::from(warn) },
+                purple: rgb(0x9b8cff),
+                cyan: rgb(0x46cff4),
+                rose: rgb(0xff7aa8),
+                term_bg: rgb(0x141519),
+                term_fg: rgb(0xe5e7ef),
+            }
+        } else {
+            let accent = rgb(0x0067c0);
+            let danger = rgb(0xc42b1c);
+            let success = rgb(0x1f9d55);
+            let warn = rgb(0xc27a00);
+            Self {
+                is_dark: false,
+                window_bg: rgb(0xf3f3f3),
+                chrome_bg: rgb(0xededef),
+                layer: hsla(0.0, 0.0, 1.0, 0.55),
+                layer_strong: hsla(0.0, 0.0, 1.0, 0.84),
+                card_bg: rgb(0xfbfbfc),
+                surface_subtle: rgb(0xf5f5f7),
+                hover: hsla(0.0, 0.0, 0.0, 0.04),
+                hover_strong: hsla(0.0, 0.0, 0.0, 0.07),
+                border: hsla(0.0, 0.0, 0.0, 0.08),
+                border_strong: hsla(0.0, 0.0, 0.0, 0.14),
+                ink: rgb(0x1b1c22),
+                ink_2: rgb(0x5b5f6d),
+                ink_3: rgb(0x8e92a0),
+                accent,
+                on_accent: rgb(0xffffff),
+                accent_soft: Hsla { a: 0.11, ..Hsla::from(accent) },
+                danger,
+                danger_soft: Hsla { a: 0.11, ..Hsla::from(danger) },
+                success,
+                success_soft: Hsla { a: 0.11, ..Hsla::from(success) },
+                warn,
+                warn_soft: Hsla { a: 0.12, ..Hsla::from(warn) },
+                purple: rgb(0x6a52ec),
+                cyan: rgb(0x0a8bbd),
+                rose: rgb(0xd6336c),
+                term_bg: rgb(0x181a20),
+                term_fg: rgb(0xe8eaf2),
+            }
+        }
+    }
+
+    pub fn kind_color(&self, kind: ConnectionKind) -> Rgba {
+        match kind {
+            ConnectionKind::MySql => self.cyan,
+            ConnectionKind::Postgres => self.accent,
+            ConnectionKind::Sqlite => self.purple,
+            ConnectionKind::Redis => self.rose,
+            ConnectionKind::Ssh => self.success,
+        }
+    }
+
+    pub fn env_color(&self, env: EnvTag) -> Rgba {
+        match env {
+            EnvTag::Prod => self.danger,
+            EnvTag::Staging => self.warn,
+            EnvTag::Dev => self.success,
+            EnvTag::Local => self.ink_2,
+        }
+    }
+
+    pub fn policy_color(&self, policy: McpPolicy) -> Rgba {
+        match policy {
+            McpPolicy::Disabled => self.ink_3,
+            McpPolicy::ReadOnly => self.cyan,
+            McpPolicy::ConfirmWrites => self.warn,
+            McpPolicy::ConfirmHighRisk => self.danger,
+        }
+    }
+}
+
+pub fn resolve_dark_mode(pref: ThemePreference) -> bool {
+    match pref {
+        ThemePreference::Dark => true,
+        ThemePreference::Light => false,
+        ThemePreference::System => detect_windows_dark_mode(),
+    }
+}
+
+#[cfg(windows)]
+pub fn detect_windows_dark_mode() -> bool {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
+    };
+    use windows::core::w;
+
+    let mut value: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let res = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if res.is_ok() {
+        value == 0
+    } else {
+        true
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_windows_dark_mode() -> bool {
+    true
+}
