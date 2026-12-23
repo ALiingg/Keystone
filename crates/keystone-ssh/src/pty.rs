@@ -5,7 +5,7 @@ use keystone_vault::{ConnectionProfile, VaultStore};
 use russh::ChannelMsg;
 use tokio::sync::mpsc;
 
-use crate::client::connect_profile;
+use crate::client::connect_profile_with_password;
 
 #[derive(Debug, Clone)]
 pub enum PtyEvent {
@@ -28,11 +28,12 @@ impl InteractiveSshSession {
     pub async fn spawn(
         vault: &VaultStore,
         profile: &ConnectionProfile,
+        password_override: Option<String>,
         cols: u32,
         rows: u32,
         timeout: Duration,
     ) -> Result<(Self, mpsc::UnboundedReceiver<PtyEvent>)> {
-        let conn = connect_profile(vault, profile, timeout).await?;
+        let conn = connect_profile_with_password(vault, profile, password_override, timeout).await?;
         let mut channel = conn
             .handle
             .channel_open_session()

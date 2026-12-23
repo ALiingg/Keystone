@@ -59,7 +59,6 @@ impl KeystoneApp {
                     )
                     .child(
                         Button::new("audit-refresh-btn")
-                            .ghost()
                             .small()
                             .icon(IconName::RefreshCw)
                             .label("刷新审计")
@@ -208,7 +207,6 @@ impl KeystoneApp {
                                             .when(!is_high, |el| {
                                                 el.child(
                                                     Button::new(("appr-sess", i))
-                                                        .ghost()
                                                         .small()
                                                         .label("批准此类 5 分钟")
                                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -348,7 +346,6 @@ impl KeystoneApp {
                                     .child(div().w(px(220.)).child(Input::new(&self.audit_alias_filter).xsmall()))
                                     .child(
                                         Button::new("audit-filter-btn")
-                                            .ghost()
                                             .xsmall()
                                             .label("筛选")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -375,12 +372,12 @@ impl KeystoneApp {
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.ink_2)
-                                    .child(div().w(px(140.)).child("时间"))
-                                    .child(div().w(px(62.)).child("来源"))
-                                    .child(div().w(px(130.)).child("别名 / 工具"))
-                                    .child(div().flex_1().child("脱敏语句 / 操作摘要"))
-                                    .child(div().w(px(96.)).child("决策"))
-                                    .child(div().w(px(64.)).text_right().child("耗时")),
+                                    .child(div().w(px(140.)).flex_shrink_0().pr_2().child("时间"))
+                                    .child(div().w(px(70.)).flex_shrink_0().pr_2().child("来源"))
+                                    .child(div().w(px(140.)).flex_shrink_0().pr_2().child("别名 / 工具"))
+                                    .child(div().flex_1().min_w_0().pr_2().child("脱敏语句 / 操作摘要"))
+                                    .child(div().w(px(108.)).flex_shrink_0().pr_2().child("决策"))
+                                    .child(div().w(px(64.)).flex_shrink_0().text_right().child("耗时")),
                             )
                             .children(self.audits.iter().take(60).map(|a| {
                                 let dec_c = match a.decision.as_str() {
@@ -400,18 +397,29 @@ impl KeystoneApp {
                                     .child(
                                         div()
                                             .w(px(140.))
+                                            .flex_shrink_0()
+                                            .pr_2()
                                             .font_family("Cascadia Mono")
                                             .text_color(p.ink_3)
                                             .child(short_ts),
                                     )
-                                    .child(div().w(px(62.)).child(pill_badge(
-                                        p,
-                                        a.source.clone(),
-                                        if a.source == "mcp" { p.accent } else { p.ink_2 },
-                                    )))
                                     .child(
                                         div()
-                                            .w(px(130.))
+                                            .w(px(70.))
+                                            .flex_shrink_0()
+                                            .pr_2()
+                                            .flex()
+                                            .items_center()
+                                            .child(pill_badge(
+                                                p,
+                                                a.source.clone(),
+                                                if a.source == "mcp" { p.accent } else { p.ink_2 },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(140.))
+                                            .flex_shrink_0()
                                             .pr_2()
                                             .truncate()
                                             .child(format!("{} · {}", a.alias, a.tool)),
@@ -419,20 +427,30 @@ impl KeystoneApp {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .pr_2()
                                             .font_family("Cascadia Mono")
                                             .text_color(p.ink_2)
                                             .truncate()
                                             .child(a.action_summary.clone()),
                                     )
-                                    .child(div().w(px(96.)).child(pill_badge(
-                                        p,
-                                        a.decision.clone(),
-                                        dec_c,
-                                    )))
+                                    .child(
+                                        div()
+                                            .w(px(108.))
+                                            .flex_shrink_0()
+                                            .pr_2()
+                                            .flex()
+                                            .items_center()
+                                            .child(pill_badge(
+                                                p,
+                                                a.decision.clone(),
+                                                dec_c,
+                                            )),
+                                    )
                                     .child(
                                         div()
                                             .w(px(64.))
+                                            .flex_shrink_0()
                                             .text_right()
                                             .font_family("Cascadia Mono")
                                             .text_color(p.ink_3)

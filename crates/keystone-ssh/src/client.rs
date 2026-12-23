@@ -59,15 +59,25 @@ pub fn connect_profile<'a>(
     profile: &'a ConnectionProfile,
     timeout: Duration,
 ) -> Pin<Box<dyn Future<Output = Result<SshConnection>> + Send + 'a>> {
+    connect_profile_with_password(vault, profile, None, timeout)
+}
+
+pub fn connect_profile_with_password<'a>(
+    vault: &'a VaultStore,
+    profile: &'a ConnectionProfile,
+    password_override: Option<String>,
+    timeout: Duration,
+) -> Pin<Box<dyn Future<Output = Result<SshConnection>> + Send + 'a>> {
     Box::pin(async move {
         let mut visited = HashSet::new();
-        connect_recursive(vault, profile, timeout, &mut visited).await
+        connect_recursive(vault, profile, password_override, timeout, &mut visited).await
     })
 }
 
 fn connect_recursive<'a>(
     vault: &'a VaultStore,
     profile: &'a ConnectionProfile,
+    password_override: Option<String>,
     timeout: Duration,
     visited: &'a mut HashSet<String>,
 ) -> Pin<Box<dyn Future<Output = Result<SshConnection>> + Send + 'a>> {
@@ -76,7 +86,10 @@ fn connect_recursive<'a>(
             bail!("Detected circular SSH JumpHost chain involving '{}'", profile.alias);
         }
 
-        let secrets = vault.get_secrets(&profile.id)?;
+        let mut secrets = vault.get_secrets(&profile.id)?;
+        if let Some(pw) = password_override {
+            secrets.password = Some(pw);
+        }
         let mut cfg = client::Config::default();
         cfg.inactivity_timeout = Some(Duration::from_secs(300));
         cfg.keepalive_interval = Some(Duration::from_secs(20));
@@ -96,7 +109,7 @@ fn connect_recursive<'a>(
             if jump_profile.kind != ConnectionKind::Ssh {
                 bail!("JumpHost '{}' is not an SSH connection", jump_alias);
             }
-            let jump_conn = connect_recursive(vault, &jump_profile, timeout, visited).await?;
+            let jump_conn = connect_recursive(vault, &jump_profile, None, timeout, visited).await?;
             let channel = tokio::time::timeout(
                 timeout,
                 jump_conn

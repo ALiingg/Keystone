@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
 mod motion;
@@ -9,7 +9,6 @@ mod views;
 use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 use keystone_ipc::{ApprovalBroker, start_ipc_server};
 use keystone_mcp::McpServer;
@@ -17,7 +16,7 @@ use keystone_ssh::TunnelManager;
 use keystone_vault::VaultStore;
 
 use crate::app::{KeystoneApp, NavTab};
-use crate::theme::resolve_dark_mode;
+use crate::theme::{resolve_dark_mode, sync_gpui_theme};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -68,18 +67,14 @@ fn run_gui(focus_approvals: bool) {
     let initial_tab = if focus_approvals {
         NavTab::McpAudit
     } else {
-        NavTab::Connections
+        NavTab::Vaults
     };
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(
-                if dark { ThemeMode::Dark } else { ThemeMode::Light },
-                None,
-                cx,
-            );
+            sync_gpui_theme(dark, None, cx);
 
             let default_size = if let Some(disp) = cx.primary_display() {
                 let db = disp.bounds().size;
@@ -114,11 +109,10 @@ fn run_gui(focus_approvals: bool) {
             let ipc_rx_holder = std::rc::Rc::new(std::cell::RefCell::new(Some(ipc_rx)));
 
             gpui_kit::open_window(opts, cx, move |window, cx| {
-                Theme::change(
-                    if dark { ThemeMode::Dark } else { ThemeMode::Light },
-                    Some(window),
-                    cx,
-                );
+                window.set_window_title("Keystone");
+                #[cfg(windows)]
+                apply_windows_app_icon();
+                sync_gpui_theme(dark, Some(window), cx);
                 let rx = ipc_rx_holder.borrow_mut().take();
                 cx.new(|cx| {
                     KeystoneApp::new(
@@ -136,4 +130,70 @@ fn run_gui(focus_approvals: bool) {
             })
             .detach_and_log_err(cx);
         });
+}
+
+#[cfg(windows)]
+fn apply_windows_app_icon() {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetSystemMetrics, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL,
+        IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+    };
+    use windows::core::{BOOL, PCWSTR};
+
+    unsafe {
+        let Ok(hmod) = GetModuleHandleW(None) else {
+            return;
+        };
+        let big_sz = GetSystemMetrics(SM_CXICON).max(32);
+        let small_sz = GetSystemMetrics(SM_CXSMICON).max(16);
+        let big_icon = LoadImageW(
+            Some(hmod.into()),
+            PCWSTR(1usize as _),
+            IMAGE_ICON,
+            big_sz,
+            big_sz,
+            LR_SHARED,
+        )
+        .ok();
+        let small_icon = LoadImageW(
+            Some(hmod.into()),
+            PCWSTR(1usize as _),
+            IMAGE_ICON,
+            small_sz,
+            small_sz,
+            LR_SHARED,
+        )
+        .ok();
+
+        struct Ctx {
+            pid: u32,
+            big: isize,
+            small: isize,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = unsafe { &*(lparam.0 as *const Ctx) };
+            let mut win_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+                if win_pid == ctx.pid {
+                    if ctx.big != 0 {
+                        SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ctx.big)));
+                    }
+                    if ctx.small != 0 {
+                        SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(ctx.small)));
+                    }
+                }
+            }
+            BOOL(1)
+        }
+
+        let ctx = Ctx {
+            pid: std::process::id(),
+            big: big_icon.map(|h| h.0 as isize).unwrap_or(0),
+            small: small_icon.map(|h| h.0 as isize).unwrap_or(0),
+        };
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&ctx as *const Ctx) as isize));
+    }
 }

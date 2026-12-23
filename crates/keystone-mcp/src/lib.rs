@@ -991,6 +991,7 @@ mod tests {
             jump_host_alias: None,
             tags: vec!["test".into()],
             notes: String::new(),
+            favorite: false,
             has_password: false,
             has_passphrase: false,
             has_inline_key: false,

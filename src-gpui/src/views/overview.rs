@@ -3,6 +3,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, IconName, Sizable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use keystone_vault::ConnectionKind;
 
@@ -20,6 +21,8 @@ impl KeystoneApp {
             .iter()
             .filter(|c| c.kind == ConnectionKind::Ssh)
             .count();
+        let active_sessions =
+            self.ssh_term_tabs.len() + self.db_tabs.len() + self.ssh_sftp_tabs.len();
         let tunnel_cnt = self.active_tunnels.len();
         let pending_cnt = self.pending_approvals.len();
         let reduced = self.is_reduced_motion(cx);
@@ -32,7 +35,7 @@ impl KeystoneApp {
             .flex()
             .flex_col()
             .gap_5()
-            // Page Header (Argus 26px display title)
+            // Page Header (Argus display title)
             .child(
                 div()
                     .flex()
@@ -54,7 +57,7 @@ impl KeystoneApp {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(p.ink_2)
-                                    .child("凭据库状态、活跃 SSH 隧道与 AI (MCP) 审批调用概览"),
+                                    .child("资产库状态、活跃会话与端口隧道、AI (MCP) 审批调用概览"),
                             ),
                     )
                     .child(
@@ -63,10 +66,17 @@ impl KeystoneApp {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new("ov-import-btn")
-                                    .ghost()
+                                Button::new("ov-cmdk-btn")
                                     .small()
-                                    .label("导入本机 SSH 配置")
+                                    .label("快速直达 (Ctrl+K)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_command_palette(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ov-import-btn")
+                                    .small()
+                                    .label("导入本机配置")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_import_modal(cx);
                                     })),
@@ -77,12 +87,12 @@ impl KeystoneApp {
                                     .small()
                                     .label("+ 新建连接")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_connection_form(ConnectionKind::MySql, window, cx);
+                                        this.open_new_connection_form(ConnectionKind::Ssh, window, cx);
                                     })),
                             ),
                     ),
             )
-            // 4 Argus KPI Cards with gentle staggered Fluent entrance
+            // 4 Argus KPI Cards with staggered Fluent entrance
             .child(
                 div()
                     .w_full()
@@ -94,9 +104,9 @@ impl KeystoneApp {
                         0,
                         seq,
                         reduced,
-                        "已存凭据",
+                        "已存资产",
                         total.to_string(),
-                        format!("数据库 {db_cnt} · SSH {ssh_cnt}"),
+                        format!("SSH {ssh_cnt} · 数据库 {db_cnt}"),
                         p.accent,
                     ))
                     .child(kpi_card(
@@ -104,13 +114,14 @@ impl KeystoneApp {
                         1,
                         seq,
                         reduced,
-                        "活跃 SSH 隧道",
-                        tunnel_cnt.to_string(),
-                        if tunnel_cnt > 0 {
-                            "端口转发运行中".into()
-                        } else {
-                            "无常驻隧道".into()
-                        },
+                        "活跃会话 / 隧道",
+                        format!("{active_sessions} / {tunnel_cnt}"),
+                        format!(
+                            "终端 {} · 数据库 {} · SFTP {}",
+                            self.ssh_term_tabs.len(),
+                            self.db_tabs.len(),
+                            self.ssh_sftp_tabs.len()
+                        ),
                         p.success,
                     ))
                     .child(kpi_card(
@@ -145,7 +156,7 @@ impl KeystoneApp {
                     .flex()
                     .flex_row()
                     .gap_4()
-                    // Left: Quick Connections
+                    // Left: Quick Connections (Favorites prioritized automatically)
                     .child(
                         section_card(p)
                             .flex_1()
@@ -162,15 +173,15 @@ impl KeystoneApp {
                                         div()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_size(px(14.))
-                                            .child("快捷连接入口"),
+                                            .child("快捷连接入口（收藏优先）"),
                                     )
                                     .child(
                                         Button::new("ov-all-conns")
                                             .ghost()
                                             .xsmall()
-                                            .label("查看全部 →")
+                                            .label("资产库 →")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.switch_tab(NavTab::Connections, cx);
+                                                this.switch_tab(NavTab::Vaults, cx);
                                             })),
                                     ),
                             )
@@ -180,7 +191,7 @@ impl KeystoneApp {
                                         .py_6()
                                         .text_center()
                                         .text_color(p.ink_3)
-                                        .child("尚未添加连接。可点击右上角「导入本机 SSH 配置」或「+ 新建连接」。")
+                                        .child("尚未添加连接。可点击右上角「导入本机配置」或「+ 新建连接」。")
                                         .into_any_element(),
                                 ]
                             } else {
@@ -190,8 +201,7 @@ impl KeystoneApp {
                                     .enumerate()
                                     .map(|(i, c)| {
                                         let id = c.id.clone();
-                                        let alias = c.alias.clone();
-                                        let is_db = c.kind.is_database();
+                                        let c_open = c.clone();
                                         div()
                                             .id(("ov-conn", i))
                                             .px_3()
@@ -203,21 +213,23 @@ impl KeystoneApp {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.select_connection(id.clone(), cx);
-                                                if is_db {
-                                                    this.switch_tab(NavTab::Database, cx);
-                                                    this.db_load_schema(alias.clone(), cx);
-                                                } else {
-                                                    this.ssh_selected_alias = Some(alias.clone());
-                                                    this.switch_tab(NavTab::SshTerminal, cx);
-                                                }
+                                                this.open_connection_primary(&c_open, window, cx);
                                             }))
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
                                                     .gap_2()
+                                                    .min_w_0()
+                                                    .when(c.favorite, |el| {
+                                                        el.child(
+                                                            Icon::new(IconName::StarFill)
+                                                                .size(px(12.))
+                                                                .text_color(p.warn),
+                                                        )
+                                                    })
                                                     .child(pill_badge(
                                                         p,
                                                         c.kind.display_name(),
@@ -226,6 +238,7 @@ impl KeystoneApp {
                                                     .child(
                                                         div()
                                                             .font_weight(FontWeight::MEDIUM)
+                                                            .truncate()
                                                             .child(c.alias.clone()),
                                                     )
                                                     .child(
@@ -233,6 +246,7 @@ impl KeystoneApp {
                                                             .font_family("Cascadia Mono")
                                                             .text_size(px(11.))
                                                             .text_color(p.ink_3)
+                                                            .truncate()
                                                             .child(c.endpoint_display()),
                                                     ),
                                             )
@@ -350,6 +364,7 @@ impl KeystoneApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn kpi_card(
     p: &ArgusPalette,
     stagger_idx: usize,
@@ -366,12 +381,7 @@ fn kpi_card(
         .flex()
         .flex_col()
         .gap_1p5()
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(p.ink_2)
-                .child(title),
-        )
+        .child(div().text_size(px(12.)).text_color(p.ink_2).child(title))
         .child(
             div()
                 .font_family("Cascadia Mono")
@@ -380,12 +390,7 @@ fn kpi_card(
                 .text_color(accent)
                 .child(figure),
         )
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(p.ink_3)
-                .child(subtitle),
-        );
+        .child(div().text_size(px(11.)).text_color(p.ink_3).child(subtitle));
 
     if reduced {
         return card.into_any_element();
@@ -399,7 +404,7 @@ fn kpi_card(
         move |el, raw| {
             let local = ((raw - delay_frac) / (1.0 - delay_frac).max(0.01)).clamp(0.0, 1.0);
             let t = ease_out(local);
-            el.opacity(t).mt(px(10.0 * (1.0 - t)))
+            el.mt(px(10.0 * (1.0 - t))).opacity(0.18 + 0.82 * t)
         },
     )
     .into_any_element()

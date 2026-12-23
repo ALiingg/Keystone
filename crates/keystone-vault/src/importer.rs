@@ -67,6 +67,7 @@ impl ImportCandidate {
             jump_host_alias: self.jump_host_alias,
             tags: self.tags,
             notes: self.notes,
+            favorite: false,
             has_password: false,
             has_passphrase: false,
             has_inline_key: false,

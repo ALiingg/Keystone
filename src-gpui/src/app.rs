@@ -1,9 +1,10 @@
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{InputState, TextareaState};
-use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 use keystone_db::{
     QueryOptions, QueryResult, TableDescription, TableSummary, describe_table, execute_query,
@@ -16,29 +17,35 @@ use keystone_ssh::{
 };
 use keystone_vault::{
     AppSettings, AuditRecord, ConnectionKind, ConnectionProfile, ConnectionSecretInput, EnvTag,
-    ImportCandidate, McpPolicy, NewAuditRecord, QueryHistoryItem, SshAuthKind, SshExecMode,
-    ThemePreference, VaultStore, scan_local_configs,
+    ImportCandidate, McpPolicy, NewAuditRecord, SshAuthKind, SshExecMode, ThemePreference,
+    VaultStore, scan_local_configs,
 };
 
 use crate::motion::IconMotions;
-use crate::terminal::TerminalScreen;
-use crate::theme::{ArgusPalette, resolve_dark_mode};
+use crate::terminal::{TerminalEmulator, TerminalSelection};
+use crate::theme::{ArgusPalette, resolve_dark_mode, sync_gpui_theme};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GlobalTab {
+    Workspace,
+    Terminal(u64),
+    Database(u64),
+    Sftp(u64),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     Overview,
-    Connections,
-    Database,
-    SshTerminal,
+    Vaults,
+    Tunnels,
     McpAudit,
     Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SshSubTab {
-    Terminal,
-    Sftp,
-    Tunnels,
+pub enum VaultViewMode {
+    Table,
+    Cards,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,6 +54,73 @@ pub enum McpSnippetTarget {
     DeepSeekHarness,
     ClaudeCode,
     Codex,
+}
+
+pub struct SshTerminalTab {
+    pub id: u64,
+    pub alias: String,
+    pub connecting: bool,
+    pub session: Option<InteractiveSshSession>,
+    pub emulator: TerminalEmulator,
+    pub selection: Option<TerminalSelection>,
+    pub last_activity: Instant,
+    pub focus_handle: FocusHandle,
+    pub last_size_px: Rc<Cell<(u16, u16)>>,
+    pub canvas_origin: Rc<Cell<(f32, f32)>>,
+}
+
+pub struct DbWorkspaceTab {
+    pub id: u64,
+    pub alias: String,
+    pub databases: Vec<String>,
+    pub selected_database: Option<String>,
+    pub tables: Vec<TableSummary>,
+    pub selected_table: Option<String>,
+    pub table_desc: Option<TableDescription>,
+    pub table_filter: Entity<InputState>,
+    pub query_input: Entity<TextareaState>,
+    pub result_filter: Entity<InputState>,
+    pub running: bool,
+    pub result: Option<QueryResult>,
+    pub error: Option<String>,
+    pub selected_cell: Option<(usize, usize)>,
+    pub result_seq: u64,
+    pub _query_sub: Subscription,
+}
+
+pub struct SshSftpTab {
+    pub id: u64,
+    pub alias: String,
+    pub path_input: Entity<InputState>,
+    pub entries: Vec<SftpEntry>,
+    pub loading: bool,
+    pub selected_file: Option<String>,
+    pub editor_input: Entity<TextareaState>,
+    pub error: Option<String>,
+}
+
+pub struct SshPasswordPrompt {
+    pub alias: String,
+    pub username: String,
+    pub endpoint: String,
+    pub open_sftp: bool,
+    pub remember_dpapi: bool,
+    pub password_input: Entity<InputState>,
+    pub _sub: Subscription,
+}
+
+#[derive(Clone)]
+pub enum ContextMenuTarget {
+    Connection(String),
+    Terminal(u64),
+    DbCell { tab_id: u64, row: usize, col: usize },
+}
+
+#[derive(Clone)]
+pub struct ContextMenuState {
+    pub pos: Point<Pixels>,
+    pub seq: u64,
+    pub target: ContextMenuTarget,
 }
 
 pub struct ConnectionForm {
@@ -78,70 +152,61 @@ pub struct KeystoneApp {
     pub tunnels: TunnelManager,
     pub broker: ApprovalBroker,
     pub ipc_port: Option<u16>,
+    pub root_focus: FocusHandle,
 
-    // Shell / Theme / Motion
+    // Shell / Theme / Motion / Global Tabs
+    pub global_tab: GlobalTab,
     pub active_tab: NavTab,
     pub nav_expanded: bool,
     pub show_inspector: bool,
     pub is_dark: bool,
-    pub reduce_motion: bool,
+    pub cursor_blink_on: bool,
+    pub term_drawer_open: bool,
     pub icon_motions: IconMotions,
     pub page_seq: u64,
     pub inspector_seq: u64,
     pub form_seq: u64,
     pub import_seq: u64,
     pub banner_seq: u64,
-    pub ssh_sub_seq: u64,
-    pub db_result_seq: u64,
     pub settings: AppSettings,
     pub status_banner: Option<(String, bool)>,
 
-    // Global Search
-    pub global_search: Entity<InputState>,
-
-    // Connections & Modals
+    // Unified Vaults (SSH + DB)
+    pub vault_search: Entity<InputState>,
+    pub vault_view_mode: VaultViewMode,
+    pub vault_tag_filter: Option<String>,
+    pub vault_favorites_only: bool,
     pub connections: Vec<ConnectionProfile>,
     pub selected_conn_id: Option<String>,
     pub kind_filter: Option<ConnectionKind>,
     pub testing_conn_id: Option<String>,
+    pub batch_pinging: bool,
     pub form: ConnectionForm,
 
-    // Local Importer Modal
+    // Modals, Context Menu, Ctrl+K Command Palette
     pub import_modal_open: bool,
     pub import_candidates: Vec<ImportCandidate>,
     pub import_selected: HashSet<usize>,
+    pub confirm_delete: Option<ConnectionProfile>,
+    pub confirm_delete_seq: u64,
+    pub ssh_pw_prompt: Option<SshPasswordPrompt>,
+    pub ssh_pw_seq: u64,
+    pub cmd_palette_open: bool,
+    pub cmd_palette_seq: u64,
+    pub cmd_palette_input: Entity<InputState>,
+    pub cmd_palette_idx: usize,
+    pub _cmd_palette_sub: Subscription,
+    pub context_menu: Option<ContextMenuState>,
+    pub context_menu_seq: u64,
 
-    // Database Studio
-    pub db_selected_alias: Option<String>,
-    pub db_databases: Vec<String>,
-    pub db_selected_database: Option<String>,
-    pub db_tables: Vec<TableSummary>,
-    pub db_selected_table: Option<String>,
-    pub db_table_desc: Option<TableDescription>,
-    pub db_table_filter: Entity<InputState>,
-    pub db_query_input: Entity<TextareaState>,
-    pub db_running: bool,
-    pub db_result: Option<QueryResult>,
-    pub db_error: Option<String>,
-    pub db_history: Vec<QueryHistoryItem>,
-    pub db_selected_row: Option<usize>,
+    // Dynamic Session Tabs
+    pub next_tab_id: u64,
+    pub ssh_term_tabs: Vec<SshTerminalTab>,
+    pub db_tabs: Vec<DbWorkspaceTab>,
+    pub ssh_sftp_tabs: Vec<SshSftpTab>,
 
-    // SSH, Terminal, SFTP, Tunnels
-    pub ssh_sub_tab: SshSubTab,
-    pub ssh_selected_alias: Option<String>,
-    pub term_connected_alias: Option<String>,
-    pub term_connecting: bool,
-    pub term_session: Option<InteractiveSshSession>,
-    pub term_screen: TerminalScreen,
-    pub term_cmd_input: Entity<InputState>,
-
-    pub sftp_path_input: Entity<InputState>,
-    pub sftp_entries: Vec<SftpEntry>,
-    pub sftp_loading: bool,
-    pub sftp_selected_file: Option<String>,
-    pub sftp_editor_input: Entity<TextareaState>,
-    pub sftp_error: Option<String>,
-
+    // Tunnels
+    pub ssh_tunnel_host_alias: Option<String>,
     pub active_tunnels: Vec<TunnelInfo>,
     pub tunnel_remote_host: Entity<InputState>,
     pub tunnel_remote_port: Entity<InputState>,
@@ -176,15 +241,10 @@ impl KeystoneApp {
         let settings = vault.get_settings().unwrap_or_default();
         let is_dark = resolve_dark_mode(settings.theme_mode);
         let connections = vault.list_connections().unwrap_or_default();
-        let audits = vault.list_audits(100, None).unwrap_or_default();
-        let db_history = vault.list_query_history(None, 30).unwrap_or_default();
+        let audits = vault.list_audits(120, None).unwrap_or_default();
 
         let selected_conn_id = connections.first().map(|c| c.id.clone());
-        let db_selected_alias = connections
-            .iter()
-            .find(|c| c.kind.is_database())
-            .map(|c| c.alias.clone());
-        let ssh_selected_alias = connections
+        let ssh_tunnel_host_alias = connections
             .iter()
             .find(|c| c.kind == ConnectionKind::Ssh)
             .map(|c| c.alias.clone());
@@ -212,36 +272,40 @@ impl KeystoneApp {
             notes: cx.new(|cx| InputState::new(window, cx).placeholder("备注说明（严禁写明文密码）")),
         };
 
-        let global_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索连接别名、主机、标签或审计 (Ctrl+K)...")
+        let vault_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索别名、主机、用户名、标签... (Ctrl+K 极速直达)")
         });
-        let db_table_filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选表名 / Key..."));
-        let db_query_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(6)
-                .default_value("SELECT 1;")
-                .placeholder("输入 SQL 语句或 Redis 命令（例如 SELECT * FROM users LIMIT 20; 或 INFO server）")
+        let cmd_palette_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入连接别名或命令，按 Enter 秒开终端 / 数据库...")
         });
+        let _cmd_palette_sub =
+            cx.subscribe_in(&cmd_palette_input, window, |this, _, ev, window, cx| match ev {
+                InputEvent::Change => {
+                    this.cmd_palette_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.execute_command_palette_selected(window, cx);
+                }
+                _ => {}
+            });
 
-        let term_cmd_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入远端命令并点击「发送」或按 Enter...")
-        });
-        let sftp_path_input = cx.new(|cx| {
+        let tunnel_remote_host = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(".")
-                .placeholder("远端目录路径，例如 /var/log 或 .")
+                .default_value("127.0.0.1")
+                .placeholder("远端目标主机")
         });
-        let sftp_editor_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(14)
-                .placeholder("点击左侧 SFTP 文件预览或编辑文本内容...")
+        let tunnel_remote_port = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("3306")
+                .placeholder("远端端口")
         });
-
-        let tunnel_remote_host = cx.new(|cx| InputState::new(window, cx).default_value("127.0.0.1").placeholder("远端目标主机"));
-        let tunnel_remote_port = cx.new(|cx| InputState::new(window, cx).default_value("3306").placeholder("远端端口"));
-        let tunnel_local_port = cx.new(|cx| InputState::new(window, cx).placeholder("本地端口（留空自动分配）"));
-
-        let audit_alias_filter = cx.new(|cx| InputState::new(window, cx).placeholder("按连接别名过滤审计..."));
+        let tunnel_local_port = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("本地端口（留空自动分配）")
+        });
+        let audit_alias_filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("按连接别名过滤审计...")
+        });
 
         let set_max_rows = cx.new(|cx| {
             InputState::new(window, cx).default_value(settings.mcp_max_rows.to_string())
@@ -256,7 +320,7 @@ impl KeystoneApp {
             InputState::new(window, cx).default_value(settings.external_terminal.clone())
         });
 
-        // Bridge IPC signals (MCP approval requests & audit updates) to GPUI entity
+        // IPC real-time MCP approval & audit signals
         if let Some(mut rx) = ipc_rx {
             let (ui_tx, ui_rx) = async_channel::unbounded::<IpcUiSignal>();
             rt.spawn(async move {
@@ -273,22 +337,49 @@ impl KeystoneApp {
                             if !app.pending_approvals.iter().any(|p| p.id == req.id) {
                                 app.pending_approvals.push(req);
                             }
-                            app.status_banner = Some((
-                                "收到新的 AI (MCP) 审批请求，请前往「MCP 与审计」确认".into(),
+                            app.set_banner(
+                                "收到新的 AI (MCP) 审批请求，请前往「MCP 与审计」确认",
                                 false,
-                            ));
-                            cx.notify();
+                                cx,
+                            );
                         }
-                        IpcUiSignal::AuditUpdated => {
-                            app.reload_audits(cx);
-                        }
+                        IpcUiSignal::AuditUpdated => app.reload_audits(cx),
                     });
                 }
             })
             .detach();
         }
 
-        // Periodic refresh of active tunnel metrics & pending approval queue
+        // Crisp 540ms native terminal cursor blink timer (zero CPU cost when not on a terminal tab)
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(540))
+                .await;
+            let res = this.update(cx, |app, cx| {
+                if let GlobalTab::Terminal(tid) = app.global_tab {
+                    let recently_active = app
+                        .ssh_term_tabs
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .is_some_and(|t| t.last_activity.elapsed() < Duration::from_millis(450));
+                    if recently_active {
+                        if !app.cursor_blink_on {
+                            app.cursor_blink_on = true;
+                            cx.notify();
+                        }
+                    } else {
+                        app.cursor_blink_on = !app.cursor_blink_on;
+                        cx.notify();
+                    }
+                }
+            });
+            if res.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        // Periodic refresh of active tunnels & pending approvals
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_secs(2))
@@ -318,65 +409,57 @@ impl KeystoneApp {
         })
         .detach();
 
-        let mut term_screen = TerminalScreen::default();
-        term_screen.push_system_line("Keystone SSH 交互终端就绪。请在左侧选择一个 SSH 连接并点击「连接终端」。");
-
         Self {
             vault,
             rt,
             tunnels,
             broker,
             ipc_port,
+            root_focus: cx.focus_handle(),
+            global_tab: GlobalTab::Workspace,
             active_tab: initial_tab,
             nav_expanded: true,
             show_inspector: true,
             is_dark,
-            reduce_motion: false,
+            cursor_blink_on: true,
+            term_drawer_open: false,
             icon_motions: IconMotions::default(),
             page_seq: 1,
             inspector_seq: 1,
             form_seq: 1,
             import_seq: 1,
             banner_seq: 1,
-            ssh_sub_seq: 1,
-            db_result_seq: 1,
             settings,
             status_banner: None,
-            global_search,
+            vault_search,
+            vault_view_mode: VaultViewMode::Table,
+            vault_tag_filter: None,
+            vault_favorites_only: false,
             connections,
             selected_conn_id,
             kind_filter: None,
             testing_conn_id: None,
+            batch_pinging: false,
             form,
             import_modal_open: false,
             import_candidates: Vec::new(),
             import_selected: HashSet::new(),
-            db_selected_alias,
-            db_databases: Vec::new(),
-            db_selected_database: None,
-            db_tables: Vec::new(),
-            db_selected_table: None,
-            db_table_desc: None,
-            db_table_filter,
-            db_query_input,
-            db_running: false,
-            db_result: None,
-            db_error: None,
-            db_history,
-            db_selected_row: None,
-            ssh_sub_tab: SshSubTab::Terminal,
-            ssh_selected_alias,
-            term_connected_alias: None,
-            term_connecting: false,
-            term_session: None,
-            term_screen,
-            term_cmd_input,
-            sftp_path_input,
-            sftp_entries: Vec::new(),
-            sftp_loading: false,
-            sftp_selected_file: None,
-            sftp_editor_input,
-            sftp_error: None,
+            confirm_delete: None,
+            confirm_delete_seq: 1,
+            ssh_pw_prompt: None,
+            ssh_pw_seq: 1,
+            cmd_palette_open: false,
+            cmd_palette_seq: 1,
+            cmd_palette_input,
+            cmd_palette_idx: 0,
+            _cmd_palette_sub,
+            context_menu: None,
+            context_menu_seq: 1,
+            next_tab_id: 1,
+            ssh_term_tabs: Vec::new(),
+            db_tabs: Vec::new(),
+            ssh_sftp_tabs: Vec::new(),
+            ssh_tunnel_host_alias,
             active_tunnels: Vec::new(),
             tunnel_remote_host,
             tunnel_remote_port,
@@ -397,18 +480,108 @@ impl KeystoneApp {
     }
 
     pub fn is_reduced_motion(&self, cx: &App) -> bool {
-        self.reduce_motion || cx.reduce_motion()
+        self.settings.reduce_motion || cx.reduce_motion()
+    }
+
+    pub fn set_banner(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        self.status_banner = Some((msg.into(), is_error));
+        self.banner_seq = self.banner_seq.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn open_context_menu(
+        &mut self,
+        pos: Point<Pixels>,
+        target: ContextMenuTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu_seq = self.context_menu_seq.wrapping_add(1);
+        self.context_menu = Some(ContextMenuState {
+            pos,
+            seq: self.context_menu_seq,
+            target,
+        });
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    // ── Global Tab & Shortcut Navigation ─────────────────────────────────────
+
+    pub fn ordered_global_tabs(&self) -> Vec<GlobalTab> {
+        let mut out = vec![GlobalTab::Workspace];
+        for t in &self.ssh_term_tabs {
+            out.push(GlobalTab::Terminal(t.id));
+        }
+        for d in &self.db_tabs {
+            out.push(GlobalTab::Database(d.id));
+        }
+        for s in &self.ssh_sftp_tabs {
+            out.push(GlobalTab::Sftp(s.id));
+        }
+        out
+    }
+
+    pub fn switch_global_tab(
+        &mut self,
+        tab: GlobalTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if self.global_tab != tab {
+            self.global_tab = tab;
+            self.page_seq = self.page_seq.wrapping_add(1);
+        }
+        if let GlobalTab::Terminal(tid) = tab {
+            if let Some(t) = self.ssh_term_tabs.iter().find(|t| t.id == tid) {
+                t.focus_handle.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cycle_global_tab(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.ordered_global_tabs();
+        if tabs.len() <= 1 {
+            return;
+        }
+        let cur = tabs
+            .iter()
+            .position(|&t| t == self.global_tab)
+            .unwrap_or(0);
+        let next = if backward {
+            (cur + tabs.len() - 1) % tabs.len()
+        } else {
+            (cur + 1) % tabs.len()
+        };
+        self.switch_global_tab(tabs[next], window, cx);
+    }
+
+    pub fn close_active_global_tab(&mut self, cx: &mut Context<Self>) {
+        match self.global_tab {
+            GlobalTab::Workspace => {}
+            GlobalTab::Terminal(id) => self.ssh_close_terminal_tab(id, cx),
+            GlobalTab::Database(id) => self.db_close_tab(id, cx),
+            GlobalTab::Sftp(id) => self.ssh_close_sftp_tab(id, cx),
+        }
     }
 
     pub fn switch_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.global_tab = GlobalTab::Workspace;
         if self.active_tab != tab {
             self.active_tab = tab;
             self.page_seq = self.page_seq.wrapping_add(1);
             if tab == NavTab::McpAudit {
                 self.reload_audits(cx);
             }
-            cx.notify();
         }
+        cx.notify();
     }
 
     pub fn select_connection(&mut self, id: String, cx: &mut Context<Self>) {
@@ -419,25 +592,78 @@ impl KeystoneApp {
         }
     }
 
-    pub fn set_banner(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
-        self.status_banner = Some((msg.into(), is_error));
-        self.banner_seq = self.banner_seq.wrapping_add(1);
+    pub fn open_connection_primary(
+        &mut self,
+        profile: &ConnectionProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if profile.kind.is_database() {
+            self.db_open_tab(profile.alias.clone(), window, cx);
+        } else {
+            self.ssh_open_terminal_tab(profile.alias.clone(), window, cx);
+        }
+    }
+
+    // ── Ctrl+K Global Command Palette ────────────────────────────────────────
+
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.cmd_palette_open = true;
+        self.cmd_palette_seq = self.cmd_palette_seq.wrapping_add(1);
+        self.cmd_palette_idx = 0;
+        self.cmd_palette_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
         cx.notify();
     }
 
-    pub fn apply_theme_pref(&mut self, pref: ThemePreference, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn command_palette_matches(&self, cx: &App) -> Vec<ConnectionProfile> {
+        let q = self
+            .cmd_palette_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        self.connections
+            .iter()
+            .filter(|c| {
+                q.is_empty()
+                    || c.alias.to_ascii_lowercase().contains(&q)
+                    || c.name.to_ascii_lowercase().contains(&q)
+                    || c.host.to_ascii_lowercase().contains(&q)
+                    || c.kind.display_name().to_ascii_lowercase().contains(&q)
+                    || c.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+            })
+            .take(10)
+            .cloned()
+            .collect()
+    }
+
+    pub fn execute_command_palette_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let matches = self.command_palette_matches(cx);
+        let idx = self.cmd_palette_idx.min(matches.len().saturating_sub(1));
+        self.cmd_palette_open = false;
+        if let Some(prof) = matches.get(idx) {
+            self.open_connection_primary(prof, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    // ── Theme & Settings ─────────────────────────────────────────────────────
+
+    pub fn apply_theme_pref(
+        &mut self,
+        pref: ThemePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings.theme_mode = pref;
         let _ = self.vault.save_settings(&self.settings);
         self.is_dark = resolve_dark_mode(pref);
-        Theme::change(
-            if self.is_dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            },
-            Some(window),
-            cx,
-        );
+        sync_gpui_theme(self.is_dark, Some(window), cx);
         cx.notify();
     }
 
@@ -450,21 +676,30 @@ impl KeystoneApp {
         self.apply_theme_pref(next, window, cx);
     }
 
+    pub fn set_terminal_theme(&mut self, theme_id: &str, cx: &mut Context<Self>) {
+        self.settings.terminal_theme = theme_id.to_string();
+        let _ = self.vault.save_settings(&self.settings);
+        cx.notify();
+    }
+
+    pub fn adjust_terminal_font(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.settings.terminal_font_size = (self.settings.terminal_font_size + delta).clamp(10.0, 22.0);
+        let _ = self.vault.save_settings(&self.settings);
+        cx.notify();
+    }
+
     pub fn reload_connections(&mut self, cx: &mut Context<Self>) {
         if let Ok(list) = self.vault.list_connections() {
             self.connections = list;
-            if self.selected_conn_id.as_ref().is_some_and(|id| !self.connections.iter().any(|c| &c.id == id)) {
+            if self
+                .selected_conn_id
+                .as_ref()
+                .is_some_and(|id| !self.connections.iter().any(|c| &c.id == id))
+            {
                 self.selected_conn_id = self.connections.first().map(|c| c.id.clone());
             }
-            if self.db_selected_alias.is_none() {
-                self.db_selected_alias = self
-                    .connections
-                    .iter()
-                    .find(|c| c.kind.is_database())
-                    .map(|c| c.alias.clone());
-            }
-            if self.ssh_selected_alias.is_none() {
-                self.ssh_selected_alias = self
+            if self.ssh_tunnel_host_alias.is_none() {
+                self.ssh_tunnel_host_alias = self
                     .connections
                     .iter()
                     .find(|c| c.kind == ConnectionKind::Ssh)
@@ -492,7 +727,21 @@ impl KeystoneApp {
         self.connections.iter().find(|c| c.id == id)
     }
 
-    pub fn open_new_connection_form(&mut self, kind: ConnectionKind, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_favorite_conn(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.vault.toggle_favorite(id).is_ok() {
+            self.reload_connections(cx);
+        }
+    }
+
+    // ── Connection CRUD / Importer / Batch Ping ──────────────────────────────
+
+    pub fn open_new_connection_form(
+        &mut self,
+        kind: ConnectionKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
         self.form.open = true;
         self.form_seq = self.form_seq.wrapping_add(1);
         self.form.editing_id = None;
@@ -508,11 +757,26 @@ impl KeystoneApp {
         } else {
             String::new()
         };
-        self.form.alias.update(cx, |s, cx| s.set_value("", window, cx));
+        self.form.alias.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
         self.form.name.update(cx, |s, cx| s.set_value("", window, cx));
-        self.form.host.update(cx, |s, cx| s.set_value(if kind == ConnectionKind::Sqlite { "" } else { "127.0.0.1" }, window, cx));
+        self.form.host.update(cx, |s, cx| {
+            s.set_value(if kind == ConnectionKind::Sqlite { "" } else { "127.0.0.1" }, window, cx)
+        });
         self.form.port.update(cx, |s, cx| s.set_value(default_port, window, cx));
-        self.form.username.update(cx, |s, cx| s.set_value(if kind == ConnectionKind::Ssh || kind == ConnectionKind::MySql { "root" } else { "" }, window, cx));
+        self.form.username.update(cx, |s, cx| {
+            s.set_value(
+                if kind == ConnectionKind::Ssh || kind == ConnectionKind::MySql {
+                    "root"
+                } else {
+                    ""
+                },
+                window,
+                cx,
+            )
+        });
         self.form.database.update(cx, |s, cx| s.set_value("", window, cx));
         self.form.password.update(cx, |s, cx| s.set_value("", window, cx));
         self.form.key_path.update(cx, |s, cx| s.set_value("", window, cx));
@@ -523,7 +787,13 @@ impl KeystoneApp {
         cx.notify();
     }
 
-    pub fn open_edit_connection_form(&mut self, profile: &ConnectionProfile, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_edit_connection_form(
+        &mut self,
+        profile: &ConnectionProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
         self.form.open = true;
         self.form_seq = self.form_seq.wrapping_add(1);
         self.form.editing_id = Some(profile.id.clone());
@@ -539,12 +809,17 @@ impl KeystoneApp {
         self.form.host.update(cx, |s, cx| s.set_value(profile.host.clone(), window, cx));
         self.form.port.update(cx, |s, cx| s.set_value(profile.port.to_string(), window, cx));
         self.form.username.update(cx, |s, cx| s.set_value(profile.username.clone(), window, cx));
-        self.form.database.update(cx, |s, cx| s.set_value(profile.database.clone().unwrap_or_default(), window, cx));
-        // Never prefill decrypted password into input box
+        self.form.database.update(cx, |s, cx| {
+            s.set_value(profile.database.clone().unwrap_or_default(), window, cx)
+        });
         self.form.password.update(cx, |s, cx| s.set_value("", window, cx));
-        self.form.key_path.update(cx, |s, cx| s.set_value(profile.ssh_key_path.clone().unwrap_or_default(), window, cx));
+        self.form.key_path.update(cx, |s, cx| {
+            s.set_value(profile.ssh_key_path.clone().unwrap_or_default(), window, cx)
+        });
         self.form.passphrase.update(cx, |s, cx| s.set_value("", window, cx));
-        self.form.jump_host.update(cx, |s, cx| s.set_value(profile.jump_host_alias.clone().unwrap_or_default(), window, cx));
+        self.form.jump_host.update(cx, |s, cx| {
+            s.set_value(profile.jump_host_alias.clone().unwrap_or_default(), window, cx)
+        });
         self.form.tags.update(cx, |s, cx| s.set_value(profile.tags.join(", "), window, cx));
         self.form.notes.update(cx, |s, cx| s.set_value(profile.notes.clone(), window, cx));
         cx.notify();
@@ -575,6 +850,14 @@ impl KeystoneApp {
         let tags_raw = self.form.tags.read(cx).value().to_string();
         let notes = self.form.notes.read(cx).value().to_string();
 
+        let existing_fav = self
+            .form
+            .editing_id
+            .as_deref()
+            .and_then(|id| self.connections.iter().find(|c| c.id == id))
+            .map(|c| c.favorite)
+            .unwrap_or(false);
+
         let tags: Vec<String> = tags_raw
             .split(',')
             .map(|s| s.trim().to_string())
@@ -599,6 +882,7 @@ impl KeystoneApp {
             jump_host_alias: if jump_val.is_empty() { None } else { Some(jump_val) },
             tags,
             notes,
+            favorite: existing_fav,
             has_password: false,
             has_passphrase: false,
             has_inline_key: false,
@@ -623,21 +907,66 @@ impl KeystoneApp {
                 self.form.open = false;
                 self.selected_conn_id = Some(saved.id.clone());
                 self.reload_connections(cx);
-                self.set_banner(format!("已安全保存凭据「{}」（Windows DPAPI 加密）", saved.alias), false, cx);
+                self.set_banner(
+                    format!("已安全保存凭据「{}」（Windows DPAPI 加密）", saved.alias),
+                    false,
+                    cx,
+                );
             }
-            Err(e) => {
-                self.set_banner(format!("保存连接失败：{e}"), true, cx);
-            }
+            Err(e) => self.set_banner(format!("保存连接失败：{e}"), true, cx),
         }
     }
 
-    pub fn delete_selected_connection(&mut self, cx: &mut Context<Self>) {
-        let Some(conn) = self.selected_connection().cloned() else {
+    pub fn request_delete_connection(
+        &mut self,
+        profile: ConnectionProfile,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.confirm_delete = Some(profile);
+        self.confirm_delete_seq = self.confirm_delete_seq.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn execute_confirmed_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(conn) = self.confirm_delete.take() else {
             return;
         };
         match self.vault.delete_connection(&conn.id) {
             Ok(_) => {
-                self.selected_conn_id = None;
+                let term_ids: Vec<u64> = self
+                    .ssh_term_tabs
+                    .iter()
+                    .filter(|t| t.alias == conn.alias)
+                    .map(|t| t.id)
+                    .collect();
+                for tid in term_ids {
+                    self.ssh_close_terminal_tab(tid, cx);
+                }
+                let db_ids: Vec<u64> = self
+                    .db_tabs
+                    .iter()
+                    .filter(|t| t.alias == conn.alias)
+                    .map(|t| t.id)
+                    .collect();
+                for did in db_ids {
+                    self.db_close_tab(did, cx);
+                }
+                let sftp_ids: Vec<u64> = self
+                    .ssh_sftp_tabs
+                    .iter()
+                    .filter(|t| t.alias == conn.alias)
+                    .map(|t| t.id)
+                    .collect();
+                for sid in sftp_ids {
+                    self.ssh_close_sftp_tab(sid, cx);
+                }
+                if self.selected_conn_id.as_deref() == Some(&conn.id) {
+                    self.selected_conn_id = None;
+                }
+                if self.ssh_tunnel_host_alias.as_deref() == Some(&conn.alias) {
+                    self.ssh_tunnel_host_alias = None;
+                }
                 self.reload_connections(cx);
                 self.set_banner(format!("已删除连接「{}」及其加密凭据", conn.alias), false, cx);
             }
@@ -662,13 +991,14 @@ impl KeystoneApp {
     }
 
     pub fn test_connection_async(&mut self, profile: ConnectionProfile, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.testing_conn_id = Some(profile.id.clone());
         cx.notify();
 
         let vault = self.vault.clone();
         let tunnels = self.tunnels.clone();
         let rt = self.rt.clone();
-        let timeout = Duration::from_secs(self.settings.query_timeout_secs.min(15));
+        let timeout = Duration::from_secs(self.settings.query_timeout_secs.min(10));
         let (tx, rx) = async_channel::bounded(1);
 
         let p_clone = profile.clone();
@@ -702,6 +1032,64 @@ impl KeystoneApp {
                     }
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Concurrently test reachability/latency of a batch of connections.
+    pub fn batch_test_connections(&mut self, profiles: Vec<ConnectionProfile>, cx: &mut Context<Self>) {
+        if self.batch_pinging || profiles.is_empty() {
+            return;
+        }
+        let batch: Vec<ConnectionProfile> = profiles.into_iter().take(20).collect();
+        let total = batch.len();
+        self.batch_pinging = true;
+        self.set_banner(format!("正在并发测活 {total} 个连接..."), false, cx);
+
+        let vault = self.vault.clone();
+        let tunnels = self.tunnels.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::unbounded::<(String, Option<u64>)>();
+
+        rt.spawn(async move {
+            let mut handles = Vec::new();
+            for prof in batch {
+                let v = vault.clone();
+                let t = tunnels.clone();
+                let tx_c = tx.clone();
+                handles.push(tokio::spawn(async move {
+                    let timeout = Duration::from_secs(6);
+                    let res = match prof.kind {
+                        ConnectionKind::Ssh => test_ssh_connection(&v, &prof, timeout).await.ok(),
+                        _ => test_db_connection(&v, &t, &prof, timeout).await.ok(),
+                    };
+                    let _ = v.update_latency(&prof.id, res);
+                    let _ = tx_c.send((prof.id, res)).await;
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let mut ok_cnt = 0usize;
+            while let Ok((_id, lat)) = rx.recv().await {
+                if lat.is_some() {
+                    ok_cnt += 1;
+                }
+                let _ = this.update(cx, |app, cx| {
+                    app.reload_connections(cx);
+                });
+            }
+            let _ = this.update(cx, |app, cx| {
+                app.batch_pinging = false;
+                app.set_banner(
+                    format!("批量测活完成：{ok_cnt}/{total} 个连接可用"),
+                    ok_cnt == 0,
+                    cx,
+                );
+            });
         })
         .detach();
     }
@@ -753,23 +1141,95 @@ impl KeystoneApp {
         self.import_modal_open = false;
         self.reload_connections(cx);
         self.set_banner(
-            format!("本机配置导入完成：新增 {imported} 条，跳过重复 {skipped} 条（默认策略均为「仅只读」）"),
+            format!("本机配置导入完成：新增 {imported} 条，跳过重复 {skipped} 条（默认策略「仅只读」）"),
             false,
             cx,
         );
     }
 
-    // ── Database Studio Actions ──────────────────────────────────────────────
+    // ── Multi-Tab Database Studio ────────────────────────────────────────────
 
-    pub fn db_load_schema(&mut self, alias: String, cx: &mut Context<Self>) {
+    pub fn db_open_tab(&mut self, alias: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Reuse existing DB tab if already open
+        if let Some(existing) = self.db_tabs.iter().find(|t| t.alias == alias) {
+            let id = existing.id;
+            self.switch_global_tab(GlobalTab::Database(id), window, cx);
+            return;
+        }
         let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
             return;
         };
-        self.db_selected_alias = Some(alias.clone());
-        self.db_selected_database = profile.database.clone();
-        self.db_tables.clear();
-        self.db_table_desc = None;
-        self.db_error = None;
+
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+
+        let default_sql = match profile.kind {
+            ConnectionKind::Redis => "INFO server",
+            _ => "SELECT 1;",
+        };
+
+        let table_filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选表 / Key..."));
+        let result_filter = cx.new(|cx| InputState::new(window, cx).placeholder("结果内关键字过滤..."));
+        let query_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(6)
+                .default_value(default_sql)
+                .placeholder("输入 SQL 语句或 Redis 命令（按 Ctrl+Enter 立即执行）")
+        });
+        let _query_sub = cx.subscribe_in(&query_input, window, move |this, _, ev, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { secondary: true, .. }) {
+                this.db_run_query_in_tab(tab_id, cx);
+            }
+        });
+
+        self.db_tabs.push(DbWorkspaceTab {
+            id: tab_id,
+            alias: alias.clone(),
+            databases: Vec::new(),
+            selected_database: profile.database.clone(),
+            tables: Vec::new(),
+            selected_table: None,
+            table_desc: None,
+            table_filter,
+            query_input,
+            result_filter,
+            running: false,
+            result: None,
+            error: None,
+            selected_cell: None,
+            result_seq: 1,
+            _query_sub,
+        });
+
+        self.global_tab = GlobalTab::Database(tab_id);
+        self.page_seq = self.page_seq.wrapping_add(1);
+        self.db_load_schema_in_tab(tab_id, cx);
+    }
+
+    pub fn db_close_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.db_tabs.retain(|t| t.id != tab_id);
+        if self.global_tab == GlobalTab::Database(tab_id) {
+            self.global_tab = GlobalTab::Workspace;
+            self.page_seq = self.page_seq.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    pub fn db_load_schema_in_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(alias) = self
+            .db_tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.alias.clone())
+        else {
+            return;
+        };
+        let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
+            return;
+        };
+        if let Some(tab) = self.db_tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.error = None;
+        }
         cx.notify();
 
         let vault = self.vault.clone();
@@ -782,10 +1242,7 @@ impl KeystoneApp {
             let dbs = list_databases(&vault, &tunnels, &profile, timeout)
                 .await
                 .unwrap_or_default();
-            let active_db = profile
-                .database
-                .clone()
-                .or_else(|| dbs.first().cloned());
+            let active_db = profile.database.clone().or_else(|| dbs.first().cloned());
             let tables = list_tables(
                 &vault,
                 &tunnels,
@@ -801,13 +1258,15 @@ impl KeystoneApp {
         cx.spawn(async move |this, cx| {
             if let Ok((dbs, active_db, tables_res)) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
-                    app.db_databases = dbs;
-                    if app.db_selected_database.is_none() {
-                        app.db_selected_database = active_db;
-                    }
-                    match tables_res {
-                        Ok(t) => app.db_tables = t,
-                        Err(e) => app.db_error = Some(format!("加载表结构失败：{e}")),
+                    if let Some(tab) = app.db_tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.databases = dbs;
+                        if tab.selected_database.is_none() {
+                            tab.selected_database = active_db;
+                        }
+                        match tables_res {
+                            Ok(t) => tab.tables = t,
+                            Err(e) => tab.error = Some(format!("加载表结构失败：{e}")),
+                        }
                     }
                     cx.notify();
                 });
@@ -816,12 +1275,27 @@ impl KeystoneApp {
         .detach();
     }
 
-    pub fn db_select_database(&mut self, db_name: String, cx: &mut Context<Self>) {
-        self.db_selected_database = Some(db_name.clone());
-        let Some(alias) = self.db_selected_alias.clone() else { return };
+    pub fn db_select_database_in_tab(
+        &mut self,
+        tab_id: u64,
+        db_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(alias) = self
+            .db_tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .map(|t| {
+                t.selected_database = Some(db_name.clone());
+                t.alias.clone()
+            })
+        else {
+            return;
+        };
         let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
             return;
         };
+
         let vault = self.vault.clone();
         let tunnels = self.tunnels.clone();
         let rt = self.rt.clone();
@@ -836,12 +1310,14 @@ impl KeystoneApp {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
-                    match res {
-                        Ok(t) => {
-                            app.db_tables = t;
-                            app.db_error = None;
+                    if let Some(tab) = app.db_tabs.iter_mut().find(|t| t.id == tab_id) {
+                        match res {
+                            Ok(t) => {
+                                tab.tables = t;
+                                tab.error = None;
+                            }
+                            Err(e) => tab.error = Some(format!("切换库失败：{e}")),
                         }
-                        Err(e) => app.db_error = Some(format!("切换库失败：{e}")),
                     }
                     cx.notify();
                 });
@@ -850,69 +1326,92 @@ impl KeystoneApp {
         .detach();
     }
 
-    pub fn db_inspect_table(&mut self, table_name: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.db_selected_table = Some(table_name.clone());
-        let Some(alias) = self.db_selected_alias.clone() else { return };
+    /// Clicking a table/key loads its schema AND immediately runs a safe LIMIT 100 preview query!
+    pub fn db_preview_table_in_tab(
+        &mut self,
+        tab_id: u64,
+        table_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((alias, db, query_input)) = self
+            .db_tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .map(|t| {
+                t.selected_table = Some(table_name.clone());
+                (t.alias.clone(), t.selected_database.clone(), t.query_input.clone())
+            })
+        else {
+            return;
+        };
         let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
             return;
         };
 
-        // Pre-populate quick preview query
         let quick_q = match profile.kind {
             ConnectionKind::Redis => format!("GET {table_name}"),
-            ConnectionKind::MySql => format!("SELECT * FROM `{table_name}` LIMIT 50;"),
-            _ => format!("SELECT * FROM {table_name} LIMIT 50;"),
+            ConnectionKind::MySql => format!("SELECT * FROM `{table_name}` LIMIT 100;"),
+            _ => format!("SELECT * FROM {table_name} LIMIT 100;"),
         };
-        self.db_query_input
-            .update(cx, |s, cx| s.set_value(quick_q, window, cx));
+        query_input.update(cx, |s, cx| s.set_value(quick_q, window, cx));
 
+        // Load schema/DDL asynchronously
         let vault = self.vault.clone();
         let tunnels = self.tunnels.clone();
         let rt = self.rt.clone();
-        let db = self.db_selected_database.clone();
         let timeout = Duration::from_secs(self.settings.query_timeout_secs);
         let (tx, rx) = async_channel::bounded(1);
 
+        let tn_c = table_name.clone();
         rt.spawn(async move {
-            let desc = describe_table(&vault, &tunnels, &profile, db.as_deref(), &table_name, timeout).await;
+            let desc = describe_table(&vault, &tunnels, &profile, db.as_deref(), &tn_c, timeout).await;
             let _ = tx.send(desc).await;
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
+            if let Ok(Ok(d)) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
-                    if let Ok(d) = res {
-                        app.db_table_desc = Some(d);
+                    if let Some(tab) = app.db_tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.table_desc = Some(d);
                     }
                     cx.notify();
                 });
             }
         })
         .detach();
+
+        // Also run preview query immediately for 1-click data inspection!
+        self.db_run_query_in_tab(tab_id, cx);
     }
 
-    pub fn db_run_query(&mut self, cx: &mut Context<Self>) {
-        let Some(alias) = self.db_selected_alias.clone() else {
-            self.set_banner("请先选择一个数据库连接", true, cx);
+    pub fn db_run_query_in_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some((alias, db, sql)) = self.db_tabs.iter().find(|t| t.id == tab_id).map(|t| {
+            (
+                t.alias.clone(),
+                t.selected_database.clone(),
+                t.query_input.read(cx).value().trim().to_string(),
+            )
+        }) else {
             return;
         };
-        let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
-            return;
-        };
-        let sql = self.db_query_input.read(cx).value().trim().to_string();
         if sql.is_empty() {
             return;
         }
+        let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
+            return;
+        };
 
-        self.db_running = true;
-        self.db_error = None;
-        self.db_selected_row = None;
+        if let Some(tab) = self.db_tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.running = true;
+            tab.error = None;
+            tab.selected_cell = None;
+        }
         cx.notify();
 
         let vault = self.vault.clone();
         let tunnels = self.tunnels.clone();
         let rt = self.rt.clone();
-        let db = self.db_selected_database.clone();
         let timeout = Duration::from_secs(self.settings.query_timeout_secs);
         let (tx, rx) = async_channel::bounded(1);
 
@@ -937,7 +1436,6 @@ impl KeystoneApp {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
-                    app.db_running = false;
                     match res {
                         Ok(qr) => {
                             let row_n = qr.rows.len() as u64;
@@ -959,14 +1457,19 @@ impl KeystoneApp {
                                 rows_or_bytes: Some(row_n),
                                 error_message: None,
                             });
-                            app.db_result = Some(qr);
-                            app.db_result_seq = app.db_result_seq.wrapping_add(1);
-                            app.db_history = app.vault.list_query_history(None, 30).unwrap_or_default();
+                            if let Some(tab) = app.db_tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.running = false;
+                                tab.result = Some(qr);
+                                tab.result_seq = tab.result_seq.wrapping_add(1);
+                            }
                             app.reload_audits(cx);
                         }
                         Err(e) => {
                             let _ = app.vault.record_query_history(&alias, &sql, 0, None, false);
-                            app.db_error = Some(e.to_string());
+                            if let Some(tab) = app.db_tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.running = false;
+                                tab.error = Some(e.to_string());
+                            }
                         }
                     }
                     cx.notify();
@@ -976,25 +1479,316 @@ impl KeystoneApp {
         .detach();
     }
 
-    // ── SSH / Terminal / SFTP / Tunnel Actions ───────────────────────────────
+    pub fn db_copy_cell(&mut self, tab_id: u64, row: usize, col: usize, cx: &mut Context<Self>) {
+        let val = self
+            .db_tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.result.as_ref())
+            .and_then(|qr| qr.rows.get(row))
+            .and_then(|r| r.get(col))
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| "NULL".into());
+        cx.write_to_clipboard(ClipboardItem::new_string(val));
+        self.set_banner("已复制单元格内容", false, cx);
+    }
 
-    pub fn ssh_connect_terminal(&mut self, cx: &mut Context<Self>) {
-        let Some(alias) = self.ssh_selected_alias.clone() else {
-            self.set_banner("请先选择一个 SSH 连接", true, cx);
+    pub fn db_copy_row_json(&mut self, tab_id: u64, row: usize, cx: &mut Context<Self>) {
+        let json_str = self
+            .db_tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.result.as_ref())
+            .and_then(|qr| {
+                let r = qr.rows.get(row)?;
+                let mut map = serde_json::Map::new();
+                for (c, v) in qr.columns.iter().zip(r.iter()) {
+                    map.insert(
+                        c.name.clone(),
+                        match v {
+                            Some(s) => serde_json::Value::String(s.clone()),
+                            None => serde_json::Value::Null,
+                        },
+                    );
+                }
+                serde_json::to_string_pretty(&serde_json::Value::Object(map)).ok()
+            });
+        if let Some(s) = json_str {
+            cx.write_to_clipboard(ClipboardItem::new_string(s));
+            self.set_banner("已复制整行 JSON", false, cx);
+        }
+    }
+
+    pub fn db_copy_csv(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let csv = self
+            .db_tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.result.as_ref())
+            .map(|qr| {
+                let mut out = String::new();
+                let hdr: Vec<String> = qr.columns.iter().map(|c| csv_escape(&c.name)).collect();
+                out.push_str(&hdr.join(","));
+                out.push('\n');
+                for row in &qr.rows {
+                    let cells: Vec<String> = row
+                        .iter()
+                        .map(|v| csv_escape(v.as_deref().unwrap_or("")))
+                        .collect();
+                    out.push_str(&cells.join(","));
+                    out.push('\n');
+                }
+                out
+            });
+        if let Some(s) = csv {
+            cx.write_to_clipboard(ClipboardItem::new_string(s));
+            self.set_banner("已复制查询结果 CSV 到剪贴板", false, cx);
+        }
+    }
+
+    // ── SSH Real Terminal / SFTP / Tunnels ───────────────────────────────────
+
+    pub fn ssh_open_terminal_tab(
+        &mut self,
+        alias: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
+            return;
+        };
+        if profile.ssh_auth_kind == SshAuthKind::Password && !profile.has_password {
+            self.open_ssh_password_prompt(&profile, false, window, cx);
+            return;
+        }
+        self.ssh_launch_terminal_tab_with_pw(profile, None, window, cx);
+    }
+
+    pub fn open_ssh_password_prompt(
+        &mut self,
+        profile: &ConnectionProfile,
+        open_sftp: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pw_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("输入 SSH 登录密码（按 Enter 立即连接）")
+        });
+        // Auto-focus password box immediately so user can blind-type + Enter!
+        pw_input.update(cx, |s, cx| s.focus(window, cx));
+        let sub = cx.subscribe_in(&pw_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_ssh_password_prompt(window, cx);
+            }
+        });
+        self.ssh_pw_prompt = Some(SshPasswordPrompt {
+            alias: profile.alias.clone(),
+            username: profile.username.clone(),
+            endpoint: profile.endpoint_display(),
+            open_sftp,
+            remember_dpapi: true,
+            password_input: pw_input,
+            _sub: sub,
+        });
+        self.ssh_pw_seq = self.ssh_pw_seq.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn submit_ssh_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.ssh_pw_prompt.take() else {
+            return;
+        };
+        let pw = prompt.password_input.read(cx).value().to_string();
+        if pw.is_empty() {
+            self.set_banner("密码不能为空", true, cx);
+            return;
+        }
+        let Some(profile) = self
+            .connections
+            .iter()
+            .find(|c| c.alias == prompt.alias)
+            .cloned()
+        else {
+            return;
+        };
+
+        let runtime_pw = if prompt.remember_dpapi {
+            if let Err(e) = self.vault.upsert_connection(
+                profile.clone(),
+                Some(ConnectionSecretInput {
+                    password: Some(pw.clone()),
+                    ..Default::default()
+                }),
+            ) {
+                self.set_banner(format!("保存密码失败：{e}"), true, cx);
+                return;
+            }
+            self.reload_connections(cx);
+            None
+        } else {
+            Some(pw)
+        };
+
+        let fresh_profile = self
+            .connections
+            .iter()
+            .find(|c| c.alias == prompt.alias)
+            .cloned()
+            .unwrap_or(profile);
+
+        if prompt.open_sftp {
+            self.ssh_launch_sftp_tab(fresh_profile.alias, window, cx);
+        } else {
+            self.ssh_launch_terminal_tab_with_pw(fresh_profile, runtime_pw, window, cx);
+        }
+    }
+
+    fn ssh_launch_terminal_tab_with_pw(
+        &mut self,
+        profile: ConnectionProfile,
+        password_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+
+        let focus_handle = cx.focus_handle();
+        let mut emulator = TerminalEmulator::new(36, 120);
+        emulator.push_system_line(&format!(
+            "Connecting to {} ({}@{}:{}) ...",
+            profile.alias, profile.username, profile.host, profile.port
+        ));
+
+        self.ssh_term_tabs.push(SshTerminalTab {
+            id: tab_id,
+            alias: profile.alias.clone(),
+            connecting: true,
+            session: None,
+            emulator,
+            selection: None,
+            last_activity: Instant::now(),
+            focus_handle: focus_handle.clone(),
+            last_size_px: Rc::new(Cell::new((36, 120))),
+            canvas_origin: Rc::new(Cell::new((0.0, 0.0))),
+        });
+        self.global_tab = GlobalTab::Terminal(tab_id);
+        self.page_seq = self.page_seq.wrapping_add(1);
+        focus_handle.focus(window, cx);
+        cx.notify();
+
+        self.ssh_spawn_terminal_into_tab(tab_id, profile, password_override, cx);
+    }
+
+    pub fn ssh_resize_terminal_tab(
+        &mut self,
+        tab_id: u64,
+        rows: u16,
+        cols: u16,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.ssh_term_tabs.iter_mut().find(|t| t.id == tab_id) {
+            if tab.emulator.resize(rows, cols) {
+                tab.selection = None;
+                if let Some(sess) = &tab.session {
+                    sess.resize(cols as u32, rows as u32);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn ssh_copy_terminal_selection(&mut self, tab_id: u64, cx: &mut Context<Self>) -> bool {
+        let text = self
+            .ssh_term_tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| {
+                let sel = t.selection.filter(|s| !s.is_empty())?;
+                let extracted = t.emulator.extract_selection(sel);
+                (!extracted.is_empty()).then_some(extracted)
+            });
+        if let Some(txt) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn ssh_paste_clipboard(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let Some(text) = item.text() else {
+            return;
+        };
+        if let Some(tab) = self.ssh_term_tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.focus_handle.focus(window, cx);
+            tab.emulator.reset_scroll();
+            tab.last_activity = Instant::now();
+            if let Some(sess) = &tab.session {
+                let norm = text.replace("\r\n", "\r");
+                if tab.emulator.bracketed_paste() {
+                    let mut wrapped = Vec::with_capacity(norm.len() + 12);
+                    wrapped.extend_from_slice(b"\x1b[200~");
+                    wrapped.extend_from_slice(norm.as_bytes());
+                    wrapped.extend_from_slice(b"\x1b[201~");
+                    sess.send_bytes(wrapped);
+                } else {
+                    sess.send_text(&norm);
+                }
+            }
+        }
+    }
+
+    pub fn ssh_reconnect_terminal_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(alias) = self
+            .ssh_term_tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.alias.clone())
+        else {
             return;
         };
         let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
             return;
         };
-
-        if let Some(prev) = self.term_session.take() {
-            prev.close();
+        if let Some(tab) = self.ssh_term_tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let Some(prev) = tab.session.take() {
+                prev.close();
+            }
+            tab.connecting = true;
+            tab.selection = None;
+            tab.emulator
+                .push_system_line(&format!("Reconnecting to {} ...", profile.alias));
         }
-        self.term_connecting = true;
-        self.term_screen
-            .push_system_line(&format!("正在连接 {} ({}@{}:{}) ...", profile.alias, profile.username, profile.host, profile.port));
         cx.notify();
+        self.ssh_spawn_terminal_into_tab(tab_id, profile, None, cx);
+    }
 
+    fn ssh_spawn_terminal_into_tab(
+        &mut self,
+        tab_id: u64,
+        profile: ConnectionProfile,
+        password_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (init_cols, init_rows) = self
+            .ssh_term_tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| (t.emulator.cols as u32, t.emulator.rows as u32))
+            .unwrap_or((120, 36));
         let vault = self.vault.clone();
         let rt = self.rt.clone();
         let timeout = Duration::from_secs(self.settings.query_timeout_secs);
@@ -1002,7 +1796,16 @@ impl KeystoneApp {
         let (evt_tx, evt_rx) = async_channel::unbounded::<PtyEvent>();
 
         rt.spawn(async move {
-            match InteractiveSshSession::spawn(&vault, &profile, 132, 36, timeout).await {
+            match InteractiveSshSession::spawn(
+                &vault,
+                &profile,
+                password_override,
+                init_cols,
+                init_rows,
+                timeout,
+            )
+            .await
+            {
                 Ok((sess, mut pty_rx)) => {
                     let _ = ready_tx.send(Ok(sess)).await;
                     while let Some(ev) = pty_rx.recv().await {
@@ -1017,23 +1820,28 @@ impl KeystoneApp {
             }
         });
 
-        let alias_c = alias.clone();
+        // Native 0ms coalescing reader: drains all ready PTY chunks per wake so typing & streaming are instantaneous
         cx.spawn(async move |this, cx| {
             if let Ok(res) = ready_rx.recv().await {
                 let ok = this
                     .update(cx, |app, cx| {
-                        app.term_connecting = false;
+                        let Some(tab) = app.ssh_term_tabs.iter_mut().find(|t| t.id == tab_id)
+                        else {
+                            if let Ok(sess) = res {
+                                sess.close();
+                            }
+                            return false;
+                        };
+                        tab.connecting = false;
                         match res {
                             Ok(sess) => {
-                                app.term_session = Some(sess);
-                                app.term_connected_alias = Some(alias_c.clone());
-                                app.term_screen.push_system_line(&format!("已连接到 {alias_c} (PTY xterm-256color)"));
+                                sess.resize(tab.emulator.cols as u32, tab.emulator.rows as u32);
+                                tab.session = Some(sess);
                                 cx.notify();
                                 true
                             }
                             Err(e) => {
-                                app.term_connected_alias = None;
-                                app.term_screen.push_system_line(&format!("连接失败：{e}"));
+                                tab.emulator.push_system_line(&format!("Connection failed: {e}"));
                                 cx.notify();
                                 false
                             }
@@ -1042,22 +1850,40 @@ impl KeystoneApp {
                     .unwrap_or(false);
 
                 if ok {
-                    while let Ok(ev) = evt_rx.recv().await {
+                    while let Ok(first_ev) = evt_rx.recv().await {
+                        let mut batch = vec![first_ev];
+                        while let Ok(more) = evt_rx.try_recv() {
+                            batch.push(more);
+                            if batch.len() >= 32 {
+                                break;
+                            }
+                        }
                         let keep = this
-                            .update(cx, |app, cx| match ev {
-                                PtyEvent::Data(bytes) => {
-                                    app.term_screen.feed(&bytes);
-                                    cx.notify();
-                                    true
+                            .update(cx, |app, cx| {
+                                let Some(tab) =
+                                    app.ssh_term_tabs.iter_mut().find(|t| t.id == tab_id)
+                                else {
+                                    return false;
+                                };
+                                let mut alive = true;
+                                for ev in batch {
+                                    match ev {
+                                        PtyEvent::Data(bytes) => {
+                                            tab.emulator.feed(&bytes);
+                                            tab.last_activity = Instant::now();
+                                        }
+                                        PtyEvent::Closed(reason) => {
+                                            tab.session = None;
+                                            tab.emulator.push_system_line(&format!(
+                                                "[Session closed: {reason}]"
+                                            ));
+                                            alive = false;
+                                        }
+                                    }
                                 }
-                                PtyEvent::Closed(reason) => {
-                                    app.term_session = None;
-                                    app.term_connected_alias = None;
-                                    app.term_screen
-                                        .push_system_line(&format!("[会话已断开: {reason}]"));
-                                    cx.notify();
-                                    false
-                                }
+                                app.cursor_blink_on = true;
+                                cx.notify();
+                                alive
                             })
                             .unwrap_or(false);
                         if !keep {
@@ -1070,17 +1896,88 @@ impl KeystoneApp {
         .detach();
     }
 
-    pub fn ssh_send_terminal_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cmd = self.term_cmd_input.read(cx).value().to_string();
-        if let Some(sess) = &self.term_session {
-            sess.send_text(&format!("{cmd}\n"));
-            self.term_cmd_input.update(cx, |s, cx| s.set_value("", window, cx));
-        } else {
-            self.set_banner("终端尚未连接，请先点击「连接终端」", true, cx);
+    pub fn ssh_close_terminal_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(pos) = self.ssh_term_tabs.iter().position(|t| t.id == tab_id) {
+            let tab = self.ssh_term_tabs.remove(pos);
+            if let Some(sess) = tab.session {
+                sess.close();
+            }
         }
+        if self.global_tab == GlobalTab::Terminal(tab_id) {
+            self.global_tab = GlobalTab::Workspace;
+            self.page_seq = self.page_seq.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    pub fn ssh_open_sftp_tab(
+        &mut self,
+        alias: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
+            return;
+        };
+        if profile.ssh_auth_kind == SshAuthKind::Password && !profile.has_password {
+            self.open_ssh_password_prompt(&profile, true, window, cx);
+            return;
+        }
+        self.ssh_launch_sftp_tab(alias, window, cx);
+    }
+
+    fn ssh_launch_sftp_tab(
+        &mut self,
+        alias: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self.ssh_sftp_tabs.iter().find(|t| t.alias == alias) {
+            let id = existing.id;
+            self.switch_global_tab(GlobalTab::Sftp(id), window, cx);
+            return;
+        }
+
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(".")
+                .placeholder("远端目录路径，例如 /var/log 或 .")
+        });
+        let editor_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(14)
+                .placeholder("点击左侧 SFTP 文件预览或编辑文本内容...")
+        });
+
+        self.ssh_sftp_tabs.push(SshSftpTab {
+            id: tab_id,
+            alias,
+            path_input,
+            entries: Vec::new(),
+            loading: false,
+            selected_file: None,
+            editor_input,
+            error: None,
+        });
+        self.global_tab = GlobalTab::Sftp(tab_id);
+        self.page_seq = self.page_seq.wrapping_add(1);
+        self.sftp_refresh_tab(tab_id, cx);
+    }
+
+    pub fn ssh_close_sftp_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.ssh_sftp_tabs.retain(|t| t.id != tab_id);
+        if self.global_tab == GlobalTab::Sftp(tab_id) {
+            self.global_tab = GlobalTab::Workspace;
+            self.page_seq = self.page_seq.wrapping_add(1);
+        }
+        cx.notify();
     }
 
     pub fn launch_external_terminal(&mut self, profile: &ConnectionProfile, cx: &mut Context<Self>) {
+        self.context_menu = None;
         let user = if profile.username.is_empty() {
             "root"
         } else {
@@ -1124,17 +2021,22 @@ impl KeystoneApp {
         }
     }
 
-    pub fn sftp_refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(alias) = self.ssh_selected_alias.clone() else {
-            self.set_banner("请先选择一个 SSH 连接", true, cx);
+    pub fn sftp_refresh_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.ssh_sftp_tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
+        let alias = self.ssh_sftp_tabs[idx].alias.clone();
+        let dir = self.ssh_sftp_tabs[idx]
+            .path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
             return;
         };
-        let dir = self.sftp_path_input.read(cx).value().trim().to_string();
-        self.sftp_loading = true;
-        self.sftp_error = None;
+        self.ssh_sftp_tabs[idx].loading = true;
+        self.ssh_sftp_tabs[idx].error = None;
         cx.notify();
 
         let vault = self.vault.clone();
@@ -1150,10 +2052,12 @@ impl KeystoneApp {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
-                    app.sftp_loading = false;
-                    match res {
-                        Ok(entries) => app.sftp_entries = entries,
-                        Err(e) => app.sftp_error = Some(e.to_string()),
+                    if let Some(tab) = app.ssh_sftp_tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.loading = false;
+                        match res {
+                            Ok(entries) => tab.entries = entries,
+                            Err(e) => tab.error = Some(e.to_string()),
+                        }
                     }
                     cx.notify();
                 });
@@ -1162,13 +2066,23 @@ impl KeystoneApp {
         .detach();
     }
 
-    pub fn sftp_open_file(&mut self, remote_path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(alias) = self.ssh_selected_alias.clone() else { return };
+    pub fn sftp_open_file_in_tab(
+        &mut self,
+        tab_id: u64,
+        remote_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.ssh_sftp_tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let alias = self.ssh_sftp_tabs[idx].alias.clone();
+        let editor = self.ssh_sftp_tabs[idx].editor_input.clone();
         let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
             return;
         };
-        self.sftp_selected_file = Some(remote_path.clone());
-        self.sftp_loading = true;
+        self.ssh_sftp_tabs[idx].selected_file = Some(remote_path.clone());
+        self.ssh_sftp_tabs[idx].loading = true;
         cx.notify();
 
         let vault = self.vault.clone();
@@ -1181,22 +2095,23 @@ impl KeystoneApp {
             let _ = tx.send(res).await;
         });
 
-        let editor = self.sftp_editor_input.clone();
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
-                    app.sftp_loading = false;
-                    match res {
-                        Ok((text, truncated)) => {
-                            let _ = win_handle.update(cx, |_, window, cx| {
-                                editor.update(cx, |s, cx| s.set_value(text, window, cx));
-                            });
-                            if truncated {
-                                app.set_banner("文件较大，仅加载前 128 KB 预览", false, cx);
+                    if let Some(tab) = app.ssh_sftp_tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.loading = false;
+                        match res {
+                            Ok((text, truncated)) => {
+                                let _ = win_handle.update(cx, |_, window, cx| {
+                                    editor.update(cx, |s, cx| s.set_value(text, window, cx));
+                                });
+                                if truncated {
+                                    app.set_banner("文件较大，仅加载前 128 KB 预览", false, cx);
+                                }
                             }
+                            Err(e) => tab.error = Some(format!("读取失败：{e}")),
                         }
-                        Err(e) => app.sftp_error = Some(format!("读取失败：{e}")),
                     }
                     cx.notify();
                 });
@@ -1205,15 +2120,18 @@ impl KeystoneApp {
         .detach();
     }
 
-    pub fn sftp_save_current_file(&mut self, cx: &mut Context<Self>) {
-        let Some(alias) = self.ssh_selected_alias.clone() else { return };
+    pub fn sftp_save_tab_file(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.ssh_sftp_tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let alias = self.ssh_sftp_tabs[idx].alias.clone();
+        let Some(remote_path) = self.ssh_sftp_tabs[idx].selected_file.clone() else {
+            return;
+        };
+        let content = self.ssh_sftp_tabs[idx].editor_input.read(cx).value().to_string();
         let Some(profile) = self.connections.iter().find(|c| c.alias == alias).cloned() else {
             return;
         };
-        let Some(remote_path) = self.sftp_selected_file.clone() else {
-            return;
-        };
-        let content = self.sftp_editor_input.read(cx).value().to_string();
 
         let vault = self.vault.clone();
         let rt = self.rt.clone();
@@ -1237,7 +2155,7 @@ impl KeystoneApp {
     }
 
     pub fn start_manual_tunnel(&mut self, cx: &mut Context<Self>) {
-        let Some(ssh_alias) = self.ssh_selected_alias.clone() else {
+        let Some(ssh_alias) = self.ssh_tunnel_host_alias.clone() else {
             self.set_banner("请先选择一个 SSH 跳板机连接", true, cx);
             return;
         };
@@ -1274,7 +2192,10 @@ impl KeystoneApp {
                     app.active_tunnels = list;
                     match res {
                         Ok(info) => app.set_banner(
-                            format!("隧道已建立：{} → {}:{}", info.local_addr, info.remote_host, info.remote_port),
+                            format!(
+                                "隧道已建立：{} → {}:{}",
+                                info.local_addr, info.remote_host, info.remote_port
+                            ),
                             false,
                             cx,
                         ),
@@ -1300,7 +2221,12 @@ impl KeystoneApp {
 
     // ── MCP Approval & Settings ──────────────────────────────────────────────
 
-    pub fn resolve_approval(&mut self, req_id: String, outcome: ApprovalOutcome, cx: &mut Context<Self>) {
+    pub fn resolve_approval(
+        &mut self,
+        req_id: String,
+        outcome: ApprovalOutcome,
+        cx: &mut Context<Self>,
+    ) {
         let broker = self.broker.clone();
         let rt = self.rt.clone();
         let pending = rt.block_on(async move {
@@ -1349,5 +2275,13 @@ impl KeystoneApp {
                 "[mcp_servers.keystone]\ncommand = \"{escaped_json}\"\nargs = [\"--mcp\"]"
             ),
         }
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
     }
 }

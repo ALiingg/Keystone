@@ -6,6 +6,7 @@ use gpui_kit::*;
 use keystone_vault::ThemePreference;
 
 use crate::app::KeystoneApp;
+use crate::terminal::find_terminal_theme;
 use crate::theme::ArgusPalette;
 use crate::views::section_card;
 
@@ -21,6 +22,7 @@ impl KeystoneApp {
             (ThemePreference::Light, "浅色 (Argus Light)"),
             (ThemePreference::Dark, "深色 (Argus Dark)"),
         ];
+        let active_tt = find_terminal_theme(&self.settings.terminal_theme);
 
         div()
             .size_full()
@@ -45,10 +47,10 @@ impl KeystoneApp {
                         div()
                             .text_size(px(12.))
                             .text_color(p.ink_2)
-                            .child("外观主题、MCP 截断与安全守卫参数、外部终端路径"),
+                            .child("外观主题、终端交互偏好、MCP 截断与安全守卫参数"),
                     ),
             )
-            // Appearance Card
+            // Appearance & Terminal Preferences Card
             .child(
                 section_card(p)
                     .p_4()
@@ -59,7 +61,7 @@ impl KeystoneApp {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(14.))
-                            .child("外观（Argus Fluent 主题）"),
+                            .child("外观与终端体验"),
                     )
                     .child(
                         div()
@@ -103,7 +105,11 @@ impl KeystoneApp {
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
-                                    .child(div().font_weight(FontWeight::MEDIUM).child("界面动效 (Argus Fluent Motion)"))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("界面动效 (Argus Fluent Motion)"),
+                                    )
                                     .child(
                                         div()
                                             .text_size(px(11.))
@@ -113,15 +119,60 @@ impl KeystoneApp {
                             )
                             .child(
                                 Button::new("set-motion-toggle")
-                                    .ghost()
                                     .small()
-                                    .label(if self.reduce_motion {
-                                        "当前：减弱动效（点击开启完整动效）"
+                                    .label(if self.settings.reduce_motion {
+                                        "当前：减弱动效（点击开启）"
                                     } else {
                                         "当前：完整 Argus 动效（点击减弱）"
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.reduce_motion = !this.reduce_motion;
+                                        this.settings.reduce_motion = !this.settings.reduce_motion;
+                                        let _ = this.vault.save_settings(&this.settings);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("终端选中文本自动复制 (Copy on Select)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.ink_3)
+                                            .child(format!(
+                                                "当前默认终端主题：{} · 字号 {}px（可在终端右侧抽屉随时切换并持久化）",
+                                                active_tt.name,
+                                                self.settings.terminal_font_size as u32
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new("set-copy-on-sel")
+                                    .small()
+                                    .label(if self.settings.copy_on_select {
+                                        "☑ 已开启选中即复制"
+                                    } else {
+                                        "☐ 已关闭选中即复制"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.copy_on_select =
+                                            !this.settings.copy_on_select;
+                                        let _ = this.vault.save_settings(&this.settings);
                                         cx.notify();
                                     })),
                             ),
@@ -161,7 +212,7 @@ impl KeystoneApp {
                     .child(setting_row(
                         p,
                         "外部终端程序",
-                        "点击「Windows Terminal 打开」时调用的可执行文件",
+                        "点击「WT / Windows Terminal」时调用的可执行文件",
                         Input::new(&self.set_ext_terminal).small(),
                     ))
                     .child(

@@ -126,6 +126,11 @@ impl VaultStore {
             );
             "#,
         )?;
+        // Non-destructive migration for existing vault.db files
+        let _ = conn.execute(
+            "ALTER TABLE connections ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(())
     }
 
@@ -141,9 +146,10 @@ impl VaultStore {
                 c.created_at, c.updated_at,
                 EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'password') AS has_password,
                 EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'passphrase') AS has_passphrase,
-                EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'inline_key') AS has_inline_key
+                EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'inline_key') AS has_inline_key,
+                c.favorite
             FROM connections c
-            ORDER BY c.kind ASC, c.alias ASC
+            ORDER BY c.favorite DESC, c.kind ASC, c.alias ASC
             "#,
         )?;
         let rows = stmt.query_map([], map_profile_row)?;
@@ -166,7 +172,8 @@ impl VaultStore {
                 c.created_at, c.updated_at,
                 EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'password') AS has_password,
                 EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'passphrase') AS has_passphrase,
-                EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'inline_key') AS has_inline_key
+                EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'inline_key') AS has_inline_key,
+                c.favorite
             FROM connections c
             WHERE c.alias = ?1
             "#,
@@ -188,7 +195,8 @@ impl VaultStore {
                 c.created_at, c.updated_at,
                 EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'password') AS has_password,
                 EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'passphrase') AS has_passphrase,
-                EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'inline_key') AS has_inline_key
+                EXISTS(SELECT 1 FROM secrets s WHERE s.connection_id = c.id AND s.secret_kind = 'inline_key') AS has_inline_key,
+                c.favorite
             FROM connections c
             WHERE c.id = ?1
             "#,
@@ -299,6 +307,20 @@ impl VaultStore {
         tx.commit()?;
         self.get_by_id(&profile.id)?
             .context("Inserted connection disappeared")
+    }
+
+    pub fn toggle_favorite(&self, id: &str) -> Result<bool> {
+        let conn = self.conn()?;
+        let cur: i64 = conn
+            .query_row("SELECT favorite FROM connections WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap_or(0);
+        let next = if cur == 0 { 1 } else { 0 };
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE connections SET favorite = ?1, updated_at = ?2 WHERE id = ?3",
+            params![next, now, id],
+        )?;
+        Ok(next != 0)
     }
 
     pub fn update_mcp_policy(&self, id: &str, policy: McpPolicy) -> Result<()> {
@@ -549,6 +571,7 @@ fn map_profile_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionProfil
         has_password: row.get::<_, i64>(21)? != 0,
         has_passphrase: row.get::<_, i64>(22)? != 0,
         has_inline_key: row.get::<_, i64>(23)? != 0,
+        favorite: row.get::<_, i64>(24).unwrap_or(0) != 0,
     })
 }
 
@@ -607,6 +630,7 @@ mod tests {
             jump_host_alias: None,
             tags: vec!["dev".into()],
             notes: "test".into(),
+            favorite: false,
             has_password: false,
             has_passphrase: false,
             has_inline_key: false,

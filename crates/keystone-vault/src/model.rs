@@ -223,6 +223,8 @@ pub struct ConnectionProfile {
     pub jump_host_alias: Option<String>,
     pub tags: Vec<String>,
     pub notes: String,
+    #[serde(default)]
+    pub favorite: bool,
     pub has_password: bool,
     pub has_passphrase: bool,
     pub has_inline_key: bool,
@@ -385,6 +387,7 @@ impl Default for ThemePreference {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub theme_mode: ThemePreference,
     pub mcp_max_rows: usize,
@@ -393,6 +396,10 @@ pub struct AppSettings {
     pub auto_launch_approval_ui: bool,
     pub minimize_to_tray: bool,
     pub external_terminal: String,
+    pub terminal_theme: String,
+    pub terminal_font_size: f32,
+    pub copy_on_select: bool,
+    pub reduce_motion: bool,
 }
 
 impl Default for AppSettings {
@@ -405,6 +412,10 @@ impl Default for AppSettings {
             auto_launch_approval_ui: true,
             minimize_to_tray: false,
             external_terminal: "wt.exe".to_string(),
+            terminal_theme: "night-owl".to_string(),
+            terminal_font_size: 13.5,
+            copy_on_select: true,
+            reduce_motion: false,
         }
     }
 }

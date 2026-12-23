@@ -1,39 +1,58 @@
-# Keystone
+<div align="center">
+  <img src="resources/icons/icon-256.png" alt="Keystone Icon" width="112" height="112" />
+  <h1>Keystone</h1>
+  <p><strong>Pure-Rust + GPUI (Windows 11 Fluent / Argus-inspired) Database &amp; SSH Credential Vault, Interactive Terminal, Multi-Tab DB Studio, and Native MCP Server.</strong></p>
+</div>
 
-Pure-Rust + GPUI (Windows 11 Fluent / Argus-inspired) Database & SSH Credential Vault, Workbench, and Native MCP Server.
+---
 
 ## Highlights
 
-- **Zero-Plaintext Credential Vault (`keystone-vault`)**
-  - Passwords, key passphrases, and secrets are encrypted at rest with **Windows DPAPI** (`CryptProtectData` / `CryptUnprotectData`, CurrentUser scope).
+- **Zero-Plaintext Windows Credential Vault (`keystone-vault`)**
+  - Passwords, key passphrases, and secrets are encrypted at rest via **Windows DPAPI** (`CryptProtectData` / `CryptUnprotectData`, CurrentUser scope) inside `%APPDATA%\Keystone\vault.db`.
   - Non-destructive read-only importers for `~/.ssh/config`, `~/.ai-ssh/hosts.json`, and `~/.server-use/servers.yaml`.
-- **4 Database Engines + Transparent SSH Tunneling (`keystone-db`)**
-  - **MySQL / MariaDB** (`mysql_async`), **PostgreSQL** (`tokio-postgres` + `rustls`), **SQLite** (`rusqlite`), and **Redis** (`redis` + `rustls`).
-  - Automatically establishes and reuses local TCP SSH tunnels when a database profile specifies a JumpHost / Bastion alias.
-- **Pure-Rust SSH, PTY Bastion, SFTP & Port Forwarding (`keystone-ssh`)**
-  - Built on `russh` + `russh-sftp` (zero OpenSSL / `libssh2` native link headaches).
-  - Supports password / keyboard-interactive / private-key auth, multi-hop `ProxyJump`, bastion PTY shell execution fallback, SFTP browser/editor, local port forwarding with live traffic stats, built-in `vte` interactive terminal tab, and one-click external Windows Terminal launch.
-- **Policy-Gated Native MCP Server (`keystone-mcp` & `keystone-policy` & `keystone-ipc`)**
-  - Run `keystone.exe --mcp` over `stdio` JSON-RPC 2.0 (works out of the box with Antigravity, DeepSeek Harness, Claude Code, and Codex).
-  - AI clients reference connections **strictly by alias** — secrets never enter MCP arguments, responses, or audit logs.
-  - Per-connection MCP policies (`disabled`, `read_only`, `confirm_writes`, `confirm_high_risk`), SQL AST risk analysis (`sqlparser`), Redis & Shell risk classification, automatic output/row truncation, and live GUI approval prompts over authenticated local IPC.
-- **Argus-Inspired GPUI Interface (`src-gpui`)**
-  - Built with `gpui-kit 0.13.0`, featuring Windows 11 Fluent Light/Dark themes, gliding navigation indicator, collapsible sidebar & inspector drawers, `IconMotions` hover micro-interactions, Fluent progress sweep bars, breathing status dots, and reduced-motion support.
+  - Unified **Vaults** asset manager with **Table / Card Grid** view modes, Favorites pinning, tag filters, batch concurrent latency ping, double-click launch, and right-click context menus.
 
-## Build & Run (Windows)
+- **Termius-Grade Interactive SSH Terminal, SFTP & Port Forwarding (`keystone-ssh` + `src-gpui`)**
+  - Built in pure Rust on `russh` + `russh-sftp` + `vt100` (zero OpenSSL / `libssh2` native link headaches).
+  - Full-bleed **single-pass `StyledText` VT100/xterm-256color** terminal tabs with 0ms coalesced PTY streaming, dynamic remote PTY resize, mouse drag / double-click word / triple-click line selection, copy-on-select, bracketed paste, 3,000-line scrollback, and 7 persisted Termius-style themes (default `Night Owl`) with harmonized titlebar chrome.
+  - Supports password / keyboard-interactive / private-key auth, multi-hop `ProxyJump`, bastion PTY fallback, auto-focused password prompt, full-bleed SFTP browser/editor tabs, local TCP port forwarding with live traffic stats, and one-click external Windows Terminal launch.
+
+- **Multi-Tab Database Studio + Transparent SSH Tunneling (`keystone-db`)**
+  - Supports **MySQL / MariaDB** (`mysql_async`), **PostgreSQL** (`tokio-postgres` + `rustls`), **SQLite** (`rusqlite` bundled), and **Redis** (`redis` + `rustls`).
+  - Automatically establishes and reuses local TCP SSH tunnels when a database profile specifies a JumpHost / Bastion alias.
+  - Open multiple database connections simultaneously as top-level tabs; 1-click table schema + `LIMIT 100` preview, `Ctrl+Enter` execution, inline result search filter, double-click cell copy, row JSON copy, and CSV export.
+
+- **Policy-Gated Native MCP Server (`keystone-mcp` + `keystone-policy` + `keystone-ipc`)**
+  - Run `keystone.exe --mcp` over `stdio` JSON-RPC 2.0 (12 tools; works out of the box with **Antigravity**, **DeepSeek Harness**, **Claude Code**, and **Codex**, with zero CMD console window pop-up).
+  - AI clients reference connections **strictly by alias** — credentials never enter MCP arguments, responses, or audit logs.
+  - Per-connection MCP policies (`disabled`, `read_only`, `confirm_writes`, `confirm_high_risk`), SQL AST risk analysis (`sqlparser`), Redis & Shell risk classification, automatic secret redaction & output/row truncation, and live GUI approval prompts over authenticated local IPC.
+
+- **Windows 11 Fluent / Argus-Inspired GPUI Shell (`src-gpui`)**
+  - Custom 40px Windows 11 top tab titlebar with native caption buttons (`WindowControlArea::Min/Max/Close/Drag`), unified Windows 11 Fluent Accent Blue button styling, Light/Dark theme switching, `Ctrl+K` global Spotlight command palette, global tab shortcuts (`Ctrl+Tab`, `Ctrl+1..9`, `Ctrl+W`, `Esc`), gliding sidebar indicator, animated drawers, and `IconMotions` micro-interactions.
+
+## Download
+
+Grab the latest prebuilt Windows x64 binary (`keystone.exe`) from [**GitHub Releases**](https://github.com/ALiingg/Keystone/releases).
+
+## Build from Source (Windows)
+
+Requires Rust (`x86_64-pc-windows-gnu` or MSVC) and `windres` (from MSYS2 UCRT64 on GNU targets) for embedding the Windows `.ico` resource.
 
 ```powershell
+# Run tests across all workspace crates
+cargo test --workspace
+
 # Debug build & run
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Run
 
-# Release build
+# Release build (optimized & stripped single binary)
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Release
-
-# Run tests across all crates
-cargo test --workspace
 ```
 
 ## MCP Configuration (`--mcp`)
+
+### Antigravity / Claude Code
 
 ```json
 {
@@ -44,4 +63,26 @@ cargo test --workspace
     }
   }
 }
+```
+
+### Codex (`config.toml`)
+
+```toml
+[mcp_servers.keystone]
+command = "C:\\path\\to\\keystone.exe"
+args = ["--mcp"]
+```
+
+### DeepSeek Harness
+
+```yaml
+- insert:
+    - id: mcp-keystone
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: keystone
+        transport: stdio
+        command: 'C:\path\to\keystone.exe'
+        args:
+          - '--mcp'
 ```
