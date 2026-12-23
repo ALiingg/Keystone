@@ -29,8 +29,8 @@ fn main() {
         r#"#pragma code_page(65001)
 1 ICON "{escaped_icon}"
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILEOS 0x00040004
 FILETYPE 0x00000001
 BEGIN
@@ -40,8 +40,8 @@ BEGIN
     BEGIN
       VALUE "ProductName", "Keystone\0"
       VALUE "FileDescription", "Keystone — Database & SSH Vault + MCP\0"
-      VALUE "FileVersion", "0.2.0\0"
-      VALUE "ProductVersion", "0.2.0\0"
+      VALUE "FileVersion", "0.3.0\0"
+      VALUE "ProductVersion", "0.3.0\0"
     END
   END
   BLOCK "VarFileInfo"

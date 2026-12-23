@@ -400,6 +400,8 @@ pub struct AppSettings {
     pub terminal_font_size: f32,
     pub copy_on_select: bool,
     pub reduce_motion: bool,
+    pub auto_check_updates: bool,
+    pub update_proxy_url: String,
 }
 
 impl Default for AppSettings {
@@ -416,6 +418,8 @@ impl Default for AppSettings {
             terminal_font_size: 13.5,
             copy_on_select: true,
             reduce_motion: false,
+            auto_check_updates: true,
+            update_proxy_url: String::new(),
         }
     }
 }

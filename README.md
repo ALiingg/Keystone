@@ -31,13 +31,17 @@
 - **Windows 11 Fluent / Argus-Inspired GPUI Shell (`src-gpui`)**
   - Custom 40px Windows 11 top tab titlebar with native caption buttons (`WindowControlArea::Min/Max/Close/Drag`), unified Windows 11 Fluent Accent Blue button styling, Light/Dark theme switching, `Ctrl+K` global Spotlight command palette, global tab shortcuts (`Ctrl+Tab`, `Ctrl+1..9`, `Ctrl+W`, `Esc`), gliding sidebar indicator, animated drawers, and `IconMotions` micro-interactions.
 
+- **Windows NSIS Installer & Built-in Auto-Updater (`packaging/windows/keystone.nsi` + `updater.rs`)**
+  - Compact LZMA Windows Setup (`Keystone_<version>_x64-setup.exe`) with zero-UAC per-user install (`%LOCALAPPDATA%\Programs\Keystone`), Start Menu / Desktop shortcuts, and Apps & Features uninstaller (preserving `%APPDATA%\Keystone\vault.db`).
+  - Automatic GitHub Releases update check (`latest.json` + API fallback), optional mirror proxy prefix, streaming HTTPS progress, mandatory **SHA-256** verification, and 1-click silent upgrade & relaunch (works for both Installed and Portable modes!).
+
 ## Download
 
-Grab the latest prebuilt Windows x64 binary (`keystone.exe`) from [**GitHub Releases**](https://github.com/ALiingg/Keystone/releases).
+Grab the Windows Installer (`Keystone_*_x64-setup.exe`) or Portable ZIP from [**GitHub Releases**](https://github.com/ALiingg/Keystone/releases).
 
-## Build from Source (Windows)
+## Build & Package (Windows)
 
-Requires Rust (`x86_64-pc-windows-gnu` or MSVC) and `windres` (from MSYS2 UCRT64 on GNU targets) for embedding the Windows `.ico` resource.
+Requires Rust (`x86_64-pc-windows-gnu` or MSVC), `windres` (from MSYS2 UCRT64 on GNU targets), and NSIS 3.x (for compiling the setup installer).
 
 ```powershell
 # Run tests across all workspace crates
@@ -46,8 +50,8 @@ cargo test --workspace
 # Debug build & run
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Run
 
-# Release build (optimized & stripped single binary)
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Release
+# Build Release + NSIS Installer + Portable ZIP + latest.json
+powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
 ```
 
 ## MCP Configuration (`--mcp`)

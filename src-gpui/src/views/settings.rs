@@ -1,14 +1,17 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::Sizable;
+use gpui_kit::component::{IconName, Sizable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use keystone_vault::ThemePreference;
 
 use crate::app::KeystoneApp;
+use crate::motion::progress_sweep_bar;
 use crate::terminal::find_terminal_theme;
 use crate::theme::ArgusPalette;
-use crate::views::section_card;
+use crate::updater::{CURRENT_VERSION, UpdatePhase};
+use crate::views::{pill_badge, section_card};
 
 impl KeystoneApp {
     pub fn render_settings(
@@ -47,9 +50,11 @@ impl KeystoneApp {
                         div()
                             .text_size(px(12.))
                             .text_color(p.ink_2)
-                            .child("外观主题、终端交互偏好、MCP 截断与安全守卫参数"),
+                            .child("软件自动更新、外观主题、终端交互偏好、MCP 截断与安全守卫参数"),
                     ),
             )
+            // Software Update Card (GitHub Releases Auto-Updater)
+            .child(self.render_update_settings_card(p, cx))
             // Appearance & Terminal Preferences Card
             .child(
                 section_card(p)
@@ -274,6 +279,210 @@ impl KeystoneApp {
                             .child("所有密码与私钥口令均由 Windows DPAPI (CurrentUser) 加密后写入 SQLite，不以明文落盘，且绝不通过 MCP 协议返回给 AI。"),
                     ),
             )
+    }
+
+    fn render_update_settings_card(
+        &self,
+        p: &ArgusPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_checking = matches!(self.update_phase, UpdatePhase::Checking);
+        let is_downloading = matches!(self.update_phase, UpdatePhase::Downloading { .. });
+
+        let status_text = match &self.update_phase {
+            UpdatePhase::Idle => "点击「检查更新」获取 GitHub Releases 最新版本".into(),
+            UpdatePhase::Checking => "正在连接 GitHub Releases 检查更新...".into(),
+            UpdatePhase::UpToDate { checked_at } => {
+                format!("当前已是最新版本（上次检查 {checked_at}）")
+            }
+            UpdatePhase::Available(info) => format!("发现新版本 v{}，可立即下载并静默升级", info.version),
+            UpdatePhase::Downloading {
+                info,
+                downloaded,
+                total,
+            } => {
+                let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                match total {
+                    Some(t) if *t > 0 => format!(
+                        "正在下载 v{}：{:.1} / {:.1} MB ({:.0}%)",
+                        info.version,
+                        dl_mb,
+                        *t as f64 / (1024.0 * 1024.0),
+                        ((*downloaded as f64 / *t as f64) * 100.0).min(100.0)
+                    ),
+                    _ => format!("正在下载 v{}：{:.1} MB ...", info.version, dl_mb),
+                }
+            }
+            UpdatePhase::ReadyToInstall {
+                info,
+                verified_sha256,
+                ..
+            } => format!(
+                "v{} 已就绪{}，点击右侧按钮立即重启并完成更新",
+                info.version,
+                if *verified_sha256 {
+                    "（SHA-256 校验通过）"
+                } else {
+                    ""
+                }
+            ),
+            UpdatePhase::Error(e) => format!("更新检查或下载出错：{e}"),
+        };
+
+        let notes_opt = match &self.update_phase {
+            UpdatePhase::Available(info)
+            | UpdatePhase::Downloading { info, .. }
+            | UpdatePhase::ReadyToInstall { info, .. }
+                if !info.notes.trim().is_empty() =>
+            {
+                Some(info.notes.clone())
+            }
+            _ => None,
+        };
+
+        section_card(p)
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(14.))
+                                    .child("软件更新 (GitHub Releases)"),
+                            )
+                            .child(pill_badge(p, format!("v{CURRENT_VERSION}"), p.accent))
+                            .child(pill_badge(p, self.install_mode.label_zh(), p.ink_2)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(
+                                matches!(self.update_phase, UpdatePhase::Available(_)),
+                                |el| {
+                                    el.child(
+                                        Button::new("set-upd-dl")
+                                            .primary()
+                                            .small()
+                                            .label("下载新版本")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.start_update_download(cx);
+                                            })),
+                                    )
+                                },
+                            )
+                            .when(
+                                matches!(self.update_phase, UpdatePhase::ReadyToInstall { .. }),
+                                |el| {
+                                    el.child(
+                                        Button::new("set-upd-install")
+                                            .primary()
+                                            .small()
+                                            .label("立即重启并更新")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.install_ready_update(cx);
+                                            })),
+                                    )
+                                },
+                            )
+                            .child(
+                                Button::new("set-upd-check")
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label(if is_checking { "检查中..." } else { "检查更新" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.check_updates_async(false, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(if matches!(self.update_phase, UpdatePhase::Error(_)) {
+                        p.danger
+                    } else if matches!(self.update_phase, UpdatePhase::ReadyToInstall { .. }) {
+                        p.success
+                    } else {
+                        p.ink_2
+                    })
+                    .child(status_text),
+            )
+            .when(is_checking || is_downloading, |el| {
+                el.child(progress_sweep_bar("set-upd-sweep", p.accent))
+            })
+            .when_some(notes_opt, |el, notes| {
+                el.child(
+                    div()
+                        .p_3()
+                        .rounded(px(6.))
+                        .bg(p.surface_subtle)
+                        .border_1()
+                        .border_color(p.border)
+                        .max_h(px(160.))
+                        .overflow_y_scrollbar()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(11.5))
+                        .text_color(p.ink_2)
+                        .child(notes),
+                )
+            })
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(div().font_weight(FontWeight::MEDIUM).child("启动时自动检查更新"))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.ink_3)
+                                    .child("每次启动 8 秒后静默检查 GitHub Releases，有新版本时在顶部温和提示"),
+                            ),
+                    )
+                    .child(
+                        Button::new("set-autoupd-toggle")
+                            .small()
+                            .label(if self.settings.auto_check_updates {
+                                "☑ 已开启自动检查"
+                            } else {
+                                "☐ 已关闭自动检查"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.auto_check_updates =
+                                    !this.settings.auto_check_updates;
+                                let _ = this.vault.save_settings(&this.settings);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(setting_row(
+                p,
+                "GitHub 更新加速镜像（可选）",
+                "直连 GitHub 缓慢时可填镜像前缀，点击下方「保存设置」生效",
+                Input::new(&self.set_update_proxy).small(),
+            ))
     }
 }
 

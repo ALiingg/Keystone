@@ -19,9 +19,11 @@ use keystone_vault::ConnectionKind;
 use crate::app::{ContextMenuState, ContextMenuTarget, GlobalTab, KeystoneApp, NavTab};
 use crate::motion::{
     IconMotionKind, animate_f32, breathing_dot, ease_enter, ease_move, ease_out,
+    progress_sweep_bar,
 };
 use crate::terminal::find_terminal_theme;
 use crate::theme::ArgusPalette;
+use crate::updater::{CURRENT_VERSION, UpdatePhase};
 
 const CAPTION_BTN_W: f32 = 46.0;
 const CAPTION_BTN_H: f32 = 32.0;
@@ -232,6 +234,10 @@ impl Render for KeystoneApp {
             }))
             // Custom 40px Windows 11 Top Tab Title Bar (Argus caption.rs architecture)
             .child(self.render_title_bar(&p, tunnel_count, pending_count, in_workspace, window, cx))
+            // Auto-Update Notification Bar (visible when an update is available / downloading / ready)
+            .when_some(self.render_update_banner(&p, reduced, cx), |el, bar| {
+                el.child(bar)
+            })
             // Urgent MCP Approval Bar visible from any tab
             .when(
                 pending_count > 0 && !(in_workspace && self.active_tab == NavTab::McpAudit),
@@ -366,6 +372,197 @@ impl Render for KeystoneApp {
 }
 
 impl KeystoneApp {
+    fn render_update_banner(
+        &self,
+        p: &ArgusPalette,
+        reduced: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.update_banner_dismissed {
+            return None;
+        }
+        match &self.update_phase {
+            UpdatePhase::Available(info) => {
+                let ver = info.version.clone();
+                let bar = div()
+                    .w_full()
+                    .px_4()
+                    .py_1p5()
+                    .bg(p.accent_soft)
+                    .border_b_1()
+                    .border_color(Hsla::from(p.accent))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(breathing_dot("upd-avail-dot", p.accent, !reduced))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.ink)
+                                    .child(format!(
+                                        "发现新版本 Keystone v{ver}（当前 v{CURRENT_VERSION}）"
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("upd-banner-notes")
+                                    .xsmall()
+                                    .label("更新详情")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.switch_tab(NavTab::Settings, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("upd-banner-dl")
+                                    .primary()
+                                    .xsmall()
+                                    .label("立即下载更新")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_update_download(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("upd-banner-later")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("稍后")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_banner_dismissed = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                Some(bar.into_any_element())
+            }
+            UpdatePhase::Downloading {
+                info,
+                downloaded,
+                total,
+            } => {
+                let pct = total
+                    .filter(|&t| t > 0)
+                    .map(|t| ((*downloaded as f64 / t as f64) * 100.0).min(100.0))
+                    .unwrap_or(0.0);
+                let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                let label = match total {
+                    Some(t) if *t > 0 => format!(
+                        "正在下载 Keystone v{}：{:.1} / {:.1} MB ({:.0}%)",
+                        info.version,
+                        dl_mb,
+                        *t as f64 / (1024.0 * 1024.0),
+                        pct
+                    ),
+                    _ => format!("正在下载 Keystone v{}：{:.1} MB ...", info.version, dl_mb),
+                };
+                Some(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .px_4()
+                                .py_1p5()
+                                .bg(p.accent_soft)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(12.)).text_color(p.accent).child(label))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.ink_3)
+                                        .child("HTTPS 加密下载并自动校验 SHA-256"),
+                                ),
+                        )
+                        .child(progress_sweep_bar("upd-dl-sweep", p.accent))
+                        .into_any_element(),
+                )
+            }
+            UpdatePhase::ReadyToInstall {
+                info,
+                verified_sha256,
+                ..
+            } => {
+                let ver = info.version.clone();
+                let badge = if *verified_sha256 {
+                    "SHA-256 校验通过"
+                } else {
+                    "下载完成"
+                };
+                Some(
+                    div()
+                        .w_full()
+                        .px_4()
+                        .py_1p5()
+                        .bg(p.success_soft)
+                        .border_b_1()
+                        .border_color(Hsla::from(p.success))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(breathing_dot("upd-ready-dot", p.success, !reduced))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.ink)
+                                        .child(format!(
+                                            "Keystone v{ver} 更新包已就绪（{badge}）"
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("upd-banner-install")
+                                        .primary()
+                                        .xsmall()
+                                        .label("立即重启并更新")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.install_ready_update(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("upd-banner-hide-ready")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("稍后")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_banner_dismissed = true;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        }
+    }
+
     /// Custom 40px Windows 11 Top Tab TitleBar following Argus `caption.rs` architecture:
     /// - Left tab strip & right quick controls are pure client area (100% crisp clickability).
     /// - Only the middle empty spacer uses `WindowControlArea::Drag`.

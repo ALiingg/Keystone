@@ -4,6 +4,7 @@ mod app;
 mod motion;
 mod terminal;
 mod theme;
+mod updater;
 mod views;
 
 use std::sync::Arc;
@@ -37,10 +38,11 @@ fn main() {
     }
 
     let focus_approvals = args.iter().any(|a| a == "--focus-approvals");
-    run_gui(focus_approvals);
+    let just_updated = args.iter().any(|a| a == "--updated");
+    run_gui(focus_approvals, just_updated);
 }
 
-fn run_gui(focus_approvals: bool) {
+fn run_gui(focus_approvals: bool, just_updated: bool) {
     // Eliminate Windows DWM DirectComposition alpha-bleed on frameless TitleBar
     unsafe {
         std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
@@ -123,6 +125,7 @@ fn run_gui(focus_approvals: bool) {
                         ipc_port,
                         rx,
                         initial_tab,
+                        just_updated,
                         window,
                         cx,
                     )

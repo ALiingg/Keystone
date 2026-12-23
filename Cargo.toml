@@ -12,7 +12,7 @@ members = [
 default-members = ["src-gpui"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [workspace.dependencies]
@@ -40,6 +40,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "0.26"
 redis = { version = "0.27", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
 vt100 = "0.15"
+sha2 = "0.10"
+hex = "0.4"
+semver = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 gpui-kit = "0.13.0"
 windows = { version = "0.61", features = [
     "Win32_Foundation",

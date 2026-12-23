@@ -24,6 +24,10 @@ use keystone_vault::{
 use crate::motion::IconMotions;
 use crate::terminal::{TerminalEmulator, TerminalSelection};
 use crate::theme::{ArgusPalette, resolve_dark_mode, sync_gpui_theme};
+use crate::updater::{
+    CURRENT_VERSION, DownloadProgress, InstallMode, UpdatePhase, check_for_updates,
+    download_update, launch_update_and_prepare_exit,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GlobalTab {
@@ -218,11 +222,15 @@ pub struct KeystoneApp {
     pub audit_alias_filter: Entity<InputState>,
     pub mcp_snippet_target: McpSnippetTarget,
 
-    // Settings inputs
+    // Settings inputs & Auto-Updater
     pub set_max_rows: Entity<InputState>,
     pub set_max_bytes: Entity<InputState>,
     pub set_timeout_secs: Entity<InputState>,
     pub set_ext_terminal: Entity<InputState>,
+    pub set_update_proxy: Entity<InputState>,
+    pub install_mode: InstallMode,
+    pub update_phase: UpdatePhase,
+    pub update_banner_dismissed: bool,
 }
 
 impl KeystoneApp {
@@ -235,6 +243,7 @@ impl KeystoneApp {
         ipc_port: Option<u16>,
         ipc_rx: Option<tokio::sync::mpsc::UnboundedReceiver<IpcUiSignal>>,
         initial_tab: NavTab,
+        just_updated: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -319,6 +328,25 @@ impl KeystoneApp {
         let set_ext_terminal = cx.new(|cx| {
             InputState::new(window, cx).default_value(settings.external_terminal.clone())
         });
+        let set_update_proxy = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(settings.update_proxy_url.clone())
+                .placeholder("留空直连 GitHub，或填写镜像前缀如 https://gh-proxy.com")
+        });
+        let install_mode = InstallMode::detect();
+
+        // Silent background update check 8 seconds after startup
+        if settings.auto_check_updates {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(8))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.check_updates_async(true, cx);
+                });
+            })
+            .detach();
+        }
 
         // IPC real-time MCP approval & audit signals
         if let Some(mut rx) = ipc_rx {
@@ -430,7 +458,14 @@ impl KeystoneApp {
             import_seq: 1,
             banner_seq: 1,
             settings,
-            status_banner: None,
+            status_banner: if just_updated {
+                Some((
+                    format!("Keystone 已成功更新至 v{CURRENT_VERSION}"),
+                    false,
+                ))
+            } else {
+                None
+            },
             vault_search,
             vault_view_mode: VaultViewMode::Table,
             vault_tag_filter: None,
@@ -472,6 +507,10 @@ impl KeystoneApp {
             set_max_bytes,
             set_timeout_secs,
             set_ext_terminal,
+            set_update_proxy,
+            install_mode,
+            update_phase: UpdatePhase::Idle,
+            update_banner_dismissed: false,
         }
     }
 
@@ -2252,9 +2291,162 @@ impl KeystoneApp {
         if !ext.is_empty() {
             self.settings.external_terminal = ext;
         }
+        self.settings.update_proxy_url =
+            self.set_update_proxy.read(cx).value().trim().to_string();
         match self.vault.save_settings(&self.settings) {
             Ok(_) => self.set_banner("设置已保存", false, cx),
             Err(e) => self.set_banner(format!("保存设置失败：{e}"), true, cx),
+        }
+    }
+
+    // ── Auto-Updater Actions ─────────────────────────────────────────────────
+
+    pub fn check_updates_async(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. }
+        ) {
+            return;
+        }
+        if !silent {
+            self.update_phase = UpdatePhase::Checking;
+            self.update_banner_dismissed = false;
+            cx.notify();
+        }
+
+        let mode = self.install_mode.clone();
+        let proxy = self.settings.update_proxy_url.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::bounded(1);
+
+        rt.spawn(async move {
+            let res = check_for_updates(&mode, &proxy).await;
+            let _ = tx.send(res).await;
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(Some(info)) => {
+                        app.update_banner_dismissed = false;
+                        app.update_phase = UpdatePhase::Available(info);
+                        cx.notify();
+                    }
+                    Ok(None) => {
+                        let ts = chrono::Local::now().format("%H:%M:%S").to_string();
+                        app.update_phase = UpdatePhase::UpToDate { checked_at: ts };
+                        if !silent {
+                            app.set_banner(
+                                format!("当前已是最新版本 (v{CURRENT_VERSION})"),
+                                false,
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Err(e) => {
+                        if !silent {
+                            app.update_phase = UpdatePhase::Error(e.to_string());
+                            app.set_banner(format!("检查更新失败：{e}"), true, cx);
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        let info = match &self.update_phase {
+            UpdatePhase::Available(i) => i.clone(),
+            _ => return,
+        };
+        let total_hint = info.total_bytes;
+        self.update_banner_dismissed = false;
+        self.update_phase = UpdatePhase::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total: total_hint,
+        };
+        cx.notify();
+
+        let proxy = self.settings.update_proxy_url.clone();
+        let rt = self.rt.clone();
+        let (tx, rx) = async_channel::unbounded::<DownloadProgress>();
+        let info_dl = info.clone();
+
+        rt.spawn(async move {
+            download_update(&info_dl, &proxy, tx).await;
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let keep = this
+                    .update(cx, |app, cx| match ev {
+                        DownloadProgress::Bytes { downloaded, total } => {
+                            app.update_phase = UpdatePhase::Downloading {
+                                info: info.clone(),
+                                downloaded,
+                                total,
+                            };
+                            cx.notify();
+                            true
+                        }
+                        DownloadProgress::Done {
+                            file_path,
+                            verified_sha256,
+                        } => {
+                            app.update_phase = UpdatePhase::ReadyToInstall {
+                                info: info.clone(),
+                                file_path,
+                                verified_sha256,
+                            };
+                            app.set_banner(
+                                format!(
+                                    "Keystone v{} 下载完成{}，点击「立即重启并更新」即可完成升级",
+                                    info.version,
+                                    if verified_sha256 {
+                                        "（SHA-256 校验通过）"
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                                false,
+                                cx,
+                            );
+                            false
+                        }
+                        DownloadProgress::Failed(err) => {
+                            app.update_phase = UpdatePhase::Error(err.clone());
+                            app.set_banner(format!("下载更新失败：{err}"), true, cx);
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn install_ready_update(&mut self, cx: &mut Context<Self>) {
+        let (file_path, is_installer) = match &self.update_phase {
+            UpdatePhase::ReadyToInstall {
+                info, file_path, ..
+            } => (file_path.clone(), info.is_installer),
+            _ => return,
+        };
+        match launch_update_and_prepare_exit(&self.install_mode, &file_path, is_installer) {
+            Ok(()) => {
+                // Exit cleanly so NSIS silent upgrader / portable swapper can overwrite & relaunch
+                cx.quit();
+            }
+            Err(e) => {
+                self.set_banner(format!("启动更新安装失败：{e}"), true, cx);
+            }
         }
     }
 
