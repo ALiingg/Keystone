@@ -54,6 +54,7 @@ $ReadmePath = Join-Path $RepoRoot "README.md"
 
 Write-Host "==> Compiling NSIS installer ($SetupName)..." -ForegroundColor Cyan
 & $Makensis `
+    "/INPUTCHARSET" "UTF8" `
     "/DPRODUCT_VERSION=$Version" `
     "/DBINARY_PATH=$ReleaseExe" `
     "/DICON_PATH=$IconPath" `

@@ -1,4 +1,4 @@
-; Keystone Windows Installer (NSIS 3.x + Modern UI 2)
+﻿; Keystone Windows Installer (NSIS 3.x + Modern UI 2)
 ; Per-user zero-UAC installation with silent /S /RELAUNCH auto-update support.
 
 Unicode True
